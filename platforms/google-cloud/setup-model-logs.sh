@@ -56,7 +56,9 @@ Usage:
     --project-id=PROJECT_ID          GCP project ID (required)
     --bq-dataset=PREFIX              BigQuery dataset prefix (default: vertex_ai_logs)
     --bq-table=TABLE                 BigQuery table name (default: request_response_logging)
-    --bq-locations=LOC[,LOC,...]     Comma-separated regions (required, e.g. us-central1,europe-west1)
+    --bq-locations=LOC[,LOC,...]     Comma-separated regions (required, e.g. us-central1,europe-west1).
+                                     Models served from the global endpoint (Gemini 3) log only
+                                     to a multi-region dataset: include us or eu.
                                      Creates one dataset per region: vertex_ai_logs_{region}
     --sa-name=NAME                   default: straiker-scanner
 

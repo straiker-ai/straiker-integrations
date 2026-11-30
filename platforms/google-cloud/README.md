@@ -32,6 +32,7 @@ Both scripts work in a single project and are idempotent (existing resources are
 | Service account `straiker-scanner@<project>.iam.gserviceaccount.com` (`--sa-name`) | The project | The identity Straiker uses. |
 | Credential, one of: **Workload Identity Federation** (default, keyless): pool `<sa-name>-pool`, AWS provider `straiker-aws` trusting the Straiker AWS account ID you are given (attribute condition `assertion.arn.contains(':assumed-role/')`), and `roles/iam.workloadIdentityUser` on the service account for that account; **or** a service-account JSON key, only with `--allow-sa-key` | The project | What Straiker authenticates with. An existing provider whose mapping differs is never rewritten unless you pass `--force-provider-update`. |
 | **Bound mode** (with `--straiker-binding` and `--straiker-federation-role-arn`, which imply `--enable-wif`): instead of the `straiker-aws` provider and account-wide grant, a per-integration AWS provider `straiker-<first 12 hex chars of the binding>` (`--wif-provider-id` overrides) with mapping `google.subject=assertion.arn` and attribute condition `assertion.arn == 'arn:aws:sts::<12 digits>:assumed-role/<federation role name>/<binding>'`, and `roles/iam.workloadIdentityUser` on the service account for exactly that subject (`principal://.../subject/<that ARN>`) | The project | Only the Straiker session that carries your binding can impersonate the service account, rather than any role in Straiker's AWS account. If the service account still has the account-wide grant (`principalSet://.../attribute.aws_account/<12 digits>`) from an earlier run, the script leaves it in place, warns, and prints the `remove-iam-policy-binding` command; `--remove-legacy-trust` removes it. Remove it only once no other integration on the shared service account still relies on it. The provider condition and principal grant were verified live; the scripts' bound mode has been checked with `--dry-run` only. |
+| **Ascend** (only with `--enable-ascend`): service account `straiker-ascend@<project>.iam.gserviceaccount.com` (`--ascend-sa-name`), custom role `straikerAscend` with `aiplatform.reasoningEngines.{get,query}`, `aiplatform.sessions.{create,get,run,delete}` and `aiplatform.sessionEvents.list`, granted on each `--ascend-engine` only; `roles/iam.workloadIdentityUser` on it for your binding's Straiker session (with a key instead: `roles/iam.serviceAccountTokenCreator` for the scanner service account) | The project; the role binding is on each named agent, not the project | Lets Straiker red-team exactly the agents you name: Straiker mints a one-hour token for this account per assessment, and it can query those agents and nothing else. Without `--enable-ascend` nothing is created and the integration stays Discover-only. Needs bound mode (or a key): Ascend is never granted to the account-wide trust. |
 | A credential file (WIF config or JSON key) | A new private `mktemp` directory (mode 0700, file 0600) on your machine | Uploaded in the Straiker console. The scripts print its path, not its contents; delete it after onboarding. |
 
 **`setup.sh`** (Gemini Enterprise & Agent Runtime)
@@ -114,7 +115,8 @@ Main flags (`--help` lists all):
 | `--telemetry-bucket=NAME` | `setup.sh` | Use an existing bucket instead. |
 | `--gemini-location=LOC`, `--engine-id=ID` (repeatable), `--skip-gemini`, `--skip-agent-platform` | `setup.sh` | Gemini scope. |
 | `--agent-platform-log-root`, `--gemini-log-root` | `setup.sh` | Only if your sink nests logs under a folder. |
-| `--bq-locations=a,b` (required), `--bq-dataset=PREFIX`, `--bq-table=NAME`, `--create-datasets` | model logs | BigQuery layout. |
+| `--enable-ascend`, `--ascend-engine=LOCATION/ID` (repeatable), `--ascend-sa-name=NAME` | `setup.sh` | Ascend's own service account and the agents it may query; needs bound mode or a key. |
+| `--bq-locations=a,b` (required), `--bq-dataset=PREFIX`, `--bq-table=NAME`, `--create-datasets` | model logs | BigQuery layout. Gemini models served from the `global` endpoint (Gemini 3) log only to a multi-region dataset: include `us` or `eu`. |
 | `--dry-run`, `--non-interactive` | both | Print mutations only; never prompt. |
 
 ## Values to paste into Straiker
@@ -127,6 +129,7 @@ Main flags (`--help` lists all):
 | Gemini Enterprise bucket name / Agent Runtime bucket name | `GCS telemetry bucket` (the same bucket for both) |
 | Gemini Enterprise prefix / Agent Runtime prefix | `Gemini prefix` / `Agent Platform prefix` if printed; otherwise leave blank |
 | GCP credentials JSON | Contents of the credential file whose path is printed |
+| Ascend service account | `Ascend service account`, if printed (only with `--enable-ascend`) |
 
 **Vertex AI model logs** (from `setup-model-logs.sh`'s "Straiker UI inputs" block):
 

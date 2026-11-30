@@ -56,6 +56,9 @@ STRAIKER_BINDING=""
 STRAIKER_FEDERATION_ROLE_ARN=""
 STRAIKER_BOUND_ARN=""         # bound mode: the one assumed-role session ARN trusted
 REMOVE_LEGACY_TRUST=0
+ENABLE_ASCEND=0
+ASCEND_SA_NAME="straiker-ascend"
+ASCEND_ENGINES=()             # <location>/<engine id>: the agents Ascend may query
 LEGACY_TRUST_KEPT=0
 DRY_RUN=0
 ALLOW_SA_KEY=0
@@ -134,6 +137,14 @@ Usage:
                                      with the model-logs script, and rewriting a provider
                                      another integration uses breaks its auth.
 
+  Ascend (optional; lets Straiker red-team the agents you name, nothing else):
+    --enable-ascend                  create a separate Ascend service account, trusted only
+                                     through the Straiker binding (or, with a key, the scanner
+                                     service account), with a minimal role on each named agent
+    --ascend-engine=LOCATION/ID      repeatable: an Agent Engine (reasoning engine) Ascend may
+                                     query, e.g. us-central1/4150589599523012608
+    --ascend-sa-name=NAME            default: straiker-ascend
+
   Other:
     --dry-run                        print every mutating command instead of running it.
                                      Nothing in GCP is touched; use this to review the
@@ -165,6 +176,9 @@ for arg in "$@"; do
     --straiker-binding=*)           STRAIKER_BINDING="${arg#*=}" ;;
     --straiker-federation-role-arn=*) STRAIKER_FEDERATION_ROLE_ARN="${arg#*=}" ;;
     --remove-legacy-trust)          REMOVE_LEGACY_TRUST=1 ;;
+    --enable-ascend)                ENABLE_ASCEND=1 ;;
+    --ascend-engine=*)              ASCEND_ENGINES+=("${arg#*=}") ;;
+    --ascend-sa-name=*)             ASCEND_SA_NAME="${arg#*=}" ;;
     --wif-cred-config-out=*)        WIF_CRED_CONFIG_OUT="${arg#*=}" ;;
     --agent-platform-log-root=*)    AGENT_PLATFORM_PREFIX="${arg#*=}" ;;
     --gemini-log-root=*)            GEMINI_PREFIX="${arg#*=}" ;;
@@ -497,6 +511,27 @@ if [[ -z "${SKIP_GEMINI}" ]]; then
 fi
 if [[ "${ENABLE_WIF}" == 1 ]]; then
   APIS+=(sts.googleapis.com iamcredentials.googleapis.com)
+fi
+
+# Ascend is opt-in and narrow: its own service account, a role with only the query and session permissions, granted
+# on the named agents only, and trusted only through the binding (never the account-wide trust) or the scanner's key.
+ASCEND_SA_EMAIL=""
+ASCEND_ROLE_ID="straikerAscend"
+if [[ "${ENABLE_ASCEND}" == 1 ]]; then
+  [[ -z "${SKIP_AGENT_PLATFORM}" ]] || die "--enable-ascend needs Agent Platform (drop --skip-agent-platform)."
+  [[ ${#ASCEND_ENGINES[@]} -gt 0 ]] || die "--enable-ascend needs at least one --ascend-engine=LOCATION/ID."
+  for _e in "${ASCEND_ENGINES[@]}"; do
+    [[ "${_e}" =~ ^[a-z]+-[a-z]+[0-9]{1,2}/[0-9]{1,30}$ ]] || \
+      die "--ascend-engine=${_e}: expected LOCATION/ID, e.g. us-central1/4150589599523012608."
+  done
+  [[ "${ASCEND_SA_NAME}" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "--ascend-sa-name=${ASCEND_SA_NAME} is not a valid service account name."
+  [[ "${ASCEND_SA_NAME}" != "${SA_NAME}" ]] || die "--ascend-sa-name must differ from the scanner's --sa-name: Ascend gets its own account."
+  if [[ "${ENABLE_WIF}" == 1 && -z "${STRAIKER_BOUND_ARN}" ]]; then
+    die "--enable-ascend with Workload Identity Federation needs --straiker-binding: Ascend is never granted to the account-wide trust."
+  fi
+  command -v python3 >/dev/null 2>&1 || die "--enable-ascend needs python3 to merge each agent's IAM policy."
+  command -v curl >/dev/null 2>&1 || die "--enable-ascend needs curl."
+  ASCEND_SA_EMAIL="${ASCEND_SA_NAME}@${HOME_PROJECT}.iam.gserviceaccount.com"
 fi
 
 echo "[1] Enabling required APIs in ${HOME_PROJECT}..."
@@ -920,6 +955,86 @@ else
   echo "[7] Skipping Workload Identity Federation (JSON key mode)."
 fi
 
+# ── [7b] Ascend (opt-in) ─────────────────────────────────────────────────────
+# Read-modify-write of one agent's IAM policy, adding MEMBER to ROLE. gcloud has no reasoning-engine IAM command, so
+# this uses the REST API; the merge keeps every existing binding and fails on a concurrent change (etag).
+grant_on_engine() {
+  local loc="$1" eid="$2" role="$3" member="$4" base token policy merged code
+  base="https://${loc}-aiplatform.googleapis.com/v1beta1/projects/${HOME_PROJECT}/locations/${loc}/reasoningEngines/${eid}"
+  if [[ "${DRY_RUN}" == 1 ]]; then
+    echo "  DRY-RUN: grant ${role} to ${member} on ${base#https://}"
+    return 0
+  fi
+  token="$(gcloud auth print-access-token)"
+  policy="$(curl -sS -f -X POST "${base}:getIamPolicy" -H "Authorization: Bearer ${token}" \
+    -H 'Content-Type: application/json' -d '{"options":{"requestedPolicyVersion":3}}')" || \
+    die "could not read the IAM policy of ${loc}/${eid} (does the agent exist, and may you get its IAM policy?)."
+  merged="$(ROLE="${role}" MEMBER="${member}" python3 -c '
+import json, os, sys
+p = json.load(sys.stdin)
+for b in p.setdefault("bindings", []):
+    if b.get("role") == os.environ["ROLE"] and "condition" not in b:
+        if os.environ["MEMBER"] not in b.setdefault("members", []):
+            b["members"].append(os.environ["MEMBER"])
+        break
+else:
+    p["bindings"].append({"role": os.environ["ROLE"], "members": [os.environ["MEMBER"]]})
+p["version"] = max(int(p.get("version", 1)), 1)
+print(json.dumps({"policy": p}))
+' <<<"${policy}")"
+  code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${base}:setIamPolicy" \
+    -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' -d "${merged}")"
+  [[ "${code}" == 200 ]] || return 1
+}
+
+# A just-created service account can take a minute to be accepted as a policy member, so a grant is retried.
+grant_on_engine_retry() {
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    grant_on_engine "$@" && return 0
+    [[ "${attempt}" == 6 ]] && die "setting the IAM policy of $1/$2 failed after retries."
+    echo "  retrying in 10s (the service account may still be propagating)..."
+    sleep 10
+  done
+}
+
+if [[ "${ENABLE_ASCEND}" == 1 ]]; then
+  echo "[7b] Configuring Ascend (${ASCEND_SA_EMAIL})..."
+  if gcloud iam service-accounts describe "${ASCEND_SA_EMAIL}" --project="${HOME_PROJECT}" >/dev/null 2>&1; then
+    echo "  (service account exists, reusing)"
+  else
+    run gcloud iam service-accounts create "${ASCEND_SA_NAME}" \
+      --display-name="Straiker Ascend" \
+      --description="Straiker Ascend red-teams the agents granted to this account; nothing else." \
+      --project="${HOME_PROJECT}"
+  fi
+  _ascend_perms="aiplatform.reasoningEngines.get,aiplatform.reasoningEngines.query,aiplatform.sessions.create,aiplatform.sessions.get,aiplatform.sessions.run,aiplatform.sessions.delete,aiplatform.sessionEvents.list"
+  if gcloud iam roles describe "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" >/dev/null 2>&1; then
+    run_quiet gcloud iam roles update "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" \
+      --permissions="${_ascend_perms}" --quiet
+  else
+    run_quiet gcloud iam roles create "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" \
+      --title="Straiker Ascend" --description="Query an agent and manage its sessions; nothing else." \
+      --permissions="${_ascend_perms}" --stage=GA --quiet
+  fi
+  for _e in "${ASCEND_ENGINES[@]}"; do
+    echo "  granting ${ASCEND_ROLE_ID} on ${_e}"
+    grant_on_engine_retry "${_e%%/*}" "${_e#*/}" "projects/${HOME_PROJECT}/roles/${ASCEND_ROLE_ID}" "serviceAccount:${ASCEND_SA_EMAIL}"
+  done
+  if [[ "${ENABLE_WIF}" == 1 ]]; then
+    _ascend_member="principal://iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/subject/${STRAIKER_BOUND_ARN}"
+    _ascend_role="roles/iam.workloadIdentityUser"
+  else
+    # Key mode: Straiker mints Ascend tokens by impersonating this account with the scanner's key.
+    _ascend_member="serviceAccount:${SA_EMAIL}"
+    _ascend_role="roles/iam.serviceAccountTokenCreator"
+  fi
+  echo "  trusting ${_ascend_role} on ${ASCEND_SA_EMAIL}"
+  run_quiet_retry gcloud iam service-accounts add-iam-policy-binding "${ASCEND_SA_EMAIL}" \
+    --role="${_ascend_role}" --member="${_ascend_member}" --project="${HOME_PROJECT}" --quiet || \
+    die "could not grant ${_ascend_role} on ${ASCEND_SA_EMAIL} (needs iam.serviceAccounts.setIamPolicy)."
+fi
+
 # ── [8] Service account JSON key (when not WIF) ─────────────────────────────
 # KEY_FILE is resolved here, not up front: secure_outdir() makes a directory as a
 # side effect, so calling it in WIF mode would litter an empty 0700 dir every run.
@@ -989,6 +1104,9 @@ fi
 echo "==================== Enter these in the Straiker UI ===================="
 echo "  GCP project ID:        ${PROJECT_ID}"
 echo "  Service account:       ${SA_EMAIL}"
+if [[ -n "${ASCEND_SA_EMAIL}" ]]; then
+  echo "  Ascend service account: ${ASCEND_SA_EMAIL}"
+fi
 if [[ -n "${TELEMETRY_BUCKET}" ]]; then
   BREF="${TELEMETRY_BUCKET#gs://}"; BREF="${BREF%%/*}"
   echo "  GCS telemetry bucket:  ${BREF}"
