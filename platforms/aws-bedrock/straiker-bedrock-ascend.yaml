@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   Creates an IAM role that lets Straiker Ascend send red-team test prompts to
-  the Amazon Bedrock AgentCore runtimes you choose, and nothing else. It is
+  the Amazon Bedrock AgentCore runtimes you choose (or every runtime in this
+  account), and nothing else. It is
   separate from the read-only Discover role. The role is assumable only by the
   Straiker cross-account assumer role with the provided External ID.
 
@@ -23,16 +24,21 @@ Parameters:
 
   RuntimeArns:
     Type: CommaDelimitedList
+    Default: ""
     Description: >
-      Comma-separated AgentCore runtime ARNs Ascend may invoke
+      Optional. Comma-separated AgentCore runtime ARNs Ascend may invoke
       (e.g. arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/support_agent-AbC123).
+      Leave empty to allow every AgentCore runtime in this account, including ones created later.
+
+Conditions:
+  AllRuntimes: !Equals [!Join ["", !Ref RuntimeArns], ""]
 
 Resources:
   StraikerBedrockAscendRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Ref RoleName
-      Description: Straiker Ascend invokes only the AgentCore runtimes named in its policy.
+      Description: Straiker Ascend invokes only the AgentCore runtimes its policy allows.
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -61,15 +67,21 @@ Resources:
               - Sid: InvokeChosenRuntimes
                 Effect: Allow
                 Action: bedrock-agentcore:InvokeAgentRuntime
-                Resource: !Ref RuntimeArns
+                Resource: !If
+                  - AllRuntimes
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:*:${AWS::AccountId}:runtime/*"
+                  - !Ref RuntimeArns
               - Sid: InvokeChosenRuntimeEndpoints
                 Effect: Allow
                 Action: bedrock-agentcore:InvokeAgentRuntime
-                Resource: !Split
-                  - ","
-                  - !Sub
-                    - "${Runtimes}/runtime-endpoint/*"
-                    - Runtimes: !Join ["/runtime-endpoint/*,", !Ref RuntimeArns]
+                Resource: !If
+                  - AllRuntimes
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:*:${AWS::AccountId}:runtime/*/runtime-endpoint/*"
+                  - !Split
+                    - ","
+                    - !Sub
+                      - "${Runtimes}/runtime-endpoint/*"
+                      - Runtimes: !Join ["/runtime-endpoint/*,", !Ref RuntimeArns]
 
 Outputs:
   RoleArn:
