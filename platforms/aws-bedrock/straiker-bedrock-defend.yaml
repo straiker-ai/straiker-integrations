@@ -1,0 +1,113 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Creates an IAM role that lets the Straiker kill switch stop and restart
+  Amazon Bedrock agents, and a policy that denies Bedrock model calls. A kill
+  adds one statement (Sid StraikerKillSwitch) to an AgentCore runtime's
+  resource policy that denies every InvokeAgentRuntime call, and attaches the
+  deny-model-calls policy to the IAM roles the agent runs as; a restore undoes
+  exactly that. The role can read and write runtime resource policies and
+  attach or detach that one policy, nothing else. It is separate from the
+  Discover and Ascend roles, and assumable only by the Straiker cross-account
+  assumer role with the provided External ID.
+
+Parameters:
+  ExternalId:
+    Type: String
+    Description: External ID Straiker issued for this role (shown in the Straiker console).
+    MinLength: 16
+    NoEcho: true
+
+  StraikerAssumerRoleArn:
+    Type: String
+    Description: ARN of the Straiker cross-account assumer role allowed to assume this role.
+
+  RoleName:
+    Type: String
+    Default: straiker-bedrock-defend
+    Description: IAM role name.
+
+  RuntimeArns:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      Optional. Comma-separated AgentCore runtime ARNs whose resource policies the kill switch may
+      change. Leave empty to cover every AgentCore runtime in this account, including ones created
+      later. Model calls can be denied on any role in the account either way.
+
+Conditions:
+  AllRuntimes: !Equals [!Join ["", !Ref RuntimeArns], ""]
+
+Resources:
+  # Attached to an agent's IAM role while the agent is killed. Converse and ConverseStream are authorized as
+  # InvokeModel and InvokeModelWithResponseStream.
+  StraikerDenyModelCalls:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${RoleName}-deny-models"
+      Description: Straiker kill switch. Attached to a killed agent's role; denies its Bedrock model calls.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: StraikerKillSwitch
+            Effect: Deny
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+            Resource: "*"
+
+  StraikerBedrockDefendRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Straiker kill switch edits AgentCore runtime resource policies and attaches only its deny-model-calls policy.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref StraikerAssumerRoleArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+          - Effect: Allow
+            Principal:
+              AWS: !Ref StraikerAssumerRoleArn
+            Action: sts:TagSession
+      Policies:
+        - PolicyName: StraikerKillSwitch
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Identity
+                Effect: Allow
+                Action: sts:GetCallerIdentity
+                Resource: "*"
+              - Sid: RuntimeResourcePolicies
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetResourcePolicy
+                  - bedrock-agentcore:PutResourcePolicy
+                  - bedrock-agentcore:DeleteResourcePolicy
+                Resource: !If
+                  - AllRuntimes
+                  - !Sub "arn:${AWS::Partition}:bedrock-agentcore:*:${AWS::AccountId}:runtime/*"
+                  - !Ref RuntimeArns
+              # Only the deny policy above can be attached or detached: never a policy that grants anything.
+              - Sid: DenyModelCallsOnAgentRoles
+                Effect: Allow
+                Action:
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: !Ref StraikerDenyModelCalls
+
+Outputs:
+  RoleArn:
+    Description: ARN of the Defend role. Provide this to Straiker.
+    Value: !GetAtt StraikerBedrockDefendRole.Arn
+  DenyModelCallsPolicyArn:
+    Description: The policy a kill attaches to an agent's role (Straiker finds it by name; shown for reference).
+    Value: !Ref StraikerDenyModelCalls
