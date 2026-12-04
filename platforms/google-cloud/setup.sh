@@ -33,6 +33,8 @@
 #              [--gcp-project-number=...] [--wif-pool-id=...] [--wif-provider-id=...]
 #              [--agent-platform-log-root=...] [--gemini-log-root=...]
 #              [--wif-cred-config-out=PATH] [--force-provider-update]
+#              [--straiker-binding=stkb_... --straiker-federation-role-arn=...]
+#              [--remove-legacy-trust]
 #              [--dry-run] [--allow-sa-key] [--non-interactive]
 
 set -euo pipefail
@@ -47,8 +49,17 @@ STRAIKER_AWS_ACCOUNT_ID=""
 GCP_PROJECT_NUMBER=""
 WIF_POOL_ID=""
 WIF_PROVIDER_ID="straiker-aws"
+WIF_PROVIDER_ID_SET=0
 WIF_CRED_CONFIG_OUT=""
 FORCE_PROVIDER_UPDATE=0
+STRAIKER_BINDING=""
+STRAIKER_FEDERATION_ROLE_ARN=""
+STRAIKER_BOUND_ARN=""         # bound mode: the one assumed-role session ARN trusted
+REMOVE_LEGACY_TRUST=0
+ENABLE_ASCEND=0
+ASCEND_SA_NAME="straiker-ascend"
+ASCEND_ENGINES=()             # <location>/<engine id>: the agents Ascend may query
+LEGACY_TRUST_KEPT=0
 DRY_RUN=0
 ALLOW_SA_KEY=0
 KEY_FILE=""
@@ -107,15 +118,32 @@ Usage:
 
   WIF (optional; same semantics as straiker-onboarding-prerequisites.md):
     --enable-wif                     WIF only: pool + AWS provider + SA bind + cred config (no JSON key)
-    --straiker-aws-account-id=ID     12-digit Straiker AWS account (required with --enable-wif)
+    --straiker-aws-account-id=ID     12-digit Straiker AWS account (required with --enable-wif
+                                     unless --straiker-federation-role-arn is given)
+    --straiker-binding=stkb_...      bound mode: trust only Straiker sessions carrying this
+                                     binding (implies --enable-wif; needs the next flag)
+    --straiker-federation-role-arn=ARN
+                                     bound mode: the Straiker AWS role that presents the binding.
+                                     The Straiker console's setup command shows both values.
+    --remove-legacy-trust            bound mode: remove the service account's account-wide
+                                     grant to the Straiker AWS account (only warned by default)
     --gcp-project-number=N           optional; resolved via gcloud if omitted
     --wif-pool-id=ID                 default: \${SA_NAME}-pool
-    --wif-provider-id=ID             default: straiker-aws
+    --wif-provider-id=ID             default: straiker-aws (bound mode: straiker-<first 12
+                                     hex chars of the binding>)
     --wif-cred-config-out=PATH       default: a private mktemp dir (0700)
     --force-provider-update          rewrite an EXISTING provider's attribute mapping.
                                      Off by default: the default provider name is shared
                                      with the model-logs script, and rewriting a provider
                                      another integration uses breaks its auth.
+
+  Ascend (optional; lets Straiker red-team the agents you name, nothing else):
+    --enable-ascend                  create a separate Ascend service account, trusted only
+                                     through the Straiker binding (or, with a key, the scanner
+                                     service account), with a minimal role on each named agent
+    --ascend-engine=LOCATION/ID      repeatable: an Agent Engine (reasoning engine) Ascend may
+                                     query, e.g. us-central1/4150589599523012608
+    --ascend-sa-name=NAME            default: straiker-ascend
 
   Other:
     --dry-run                        print every mutating command instead of running it.
@@ -144,7 +172,13 @@ for arg in "$@"; do
     --straiker-aws-account-id=*)    STRAIKER_AWS_ACCOUNT_ID="${arg#*=}" ;;
     --gcp-project-number=*)         GCP_PROJECT_NUMBER="${arg#*=}" ;;
     --wif-pool-id=*)                WIF_POOL_ID="${arg#*=}" ;;
-    --wif-provider-id=*)            WIF_PROVIDER_ID="${arg#*=}" ;;
+    --wif-provider-id=*)            WIF_PROVIDER_ID="${arg#*=}"; WIF_PROVIDER_ID_SET=1 ;;
+    --straiker-binding=*)           STRAIKER_BINDING="${arg#*=}" ;;
+    --straiker-federation-role-arn=*) STRAIKER_FEDERATION_ROLE_ARN="${arg#*=}" ;;
+    --remove-legacy-trust)          REMOVE_LEGACY_TRUST=1 ;;
+    --enable-ascend)                ENABLE_ASCEND=1 ;;
+    --ascend-engine=*)              ASCEND_ENGINES+=("${arg#*=}") ;;
+    --ascend-sa-name=*)             ASCEND_SA_NAME="${arg#*=}" ;;
     --wif-cred-config-out=*)        WIF_CRED_CONFIG_OUT="${arg#*=}" ;;
     --agent-platform-log-root=*)    AGENT_PLATFORM_PREFIX="${arg#*=}" ;;
     --gemini-log-root=*)            GEMINI_PREFIX="${arg#*=}" ;;
@@ -171,6 +205,38 @@ interactive() {
 
 die() { echo "Error: $*" >&2; exit 2; }
 
+# Bound mode: trust one Straiker session, not the whole Straiker AWS account. Straiker
+# assumes its federation role with the binding as the STS session name, so the caller
+# ARN is exactly arn:<partition>:sts::<account>:assumed-role/<role>/<binding>.
+# The condition and principal grant were verified live; this path only by --dry-run.
+if [[ -n "${STRAIKER_BINDING}${STRAIKER_FEDERATION_ROLE_ARN}" ]]; then
+  [[ -n "${STRAIKER_BINDING}" && -n "${STRAIKER_FEDERATION_ROLE_ARN}" ]] || \
+    die "--straiker-binding and --straiker-federation-role-arn must be given together (the Straiker console shows both)."
+  [[ "${STRAIKER_BINDING}" =~ ^stkb_[0-9a-f]{32}$ ]] || \
+    die "invalid --straiker-binding '${STRAIKER_BINDING}' (expected stkb_ followed by 32 lowercase hex characters)."
+  _role_arn_re='^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+$'
+  [[ "${STRAIKER_FEDERATION_ROLE_ARN}" =~ ${_role_arn_re} ]] || \
+    die "invalid --straiker-federation-role-arn '${STRAIKER_FEDERATION_ROLE_ARN}' (expected arn:aws:iam::<12 digits>:role/<name>)."
+  _fed_partition="${STRAIKER_FEDERATION_ROLE_ARN#arn:}"; _fed_partition="${_fed_partition%%:*}"
+  _fed_account="${STRAIKER_FEDERATION_ROLE_ARN#*:iam::}"; _fed_account="${_fed_account%%:*}"
+  # Assumed-role ARNs omit the role path, so keep only the last segment.
+  _fed_role="${STRAIKER_FEDERATION_ROLE_ARN#*:role/}"; _fed_role="${_fed_role##*/}"
+  [[ -n "${_fed_role}" ]] || die "--straiker-federation-role-arn has no role name after its path."
+  if [[ -n "${STRAIKER_AWS_ACCOUNT_ID}" && "${STRAIKER_AWS_ACCOUNT_ID}" != "${_fed_account}" ]]; then
+    die "--straiker-aws-account-id (${STRAIKER_AWS_ACCOUNT_ID}) differs from the federation role's account (${_fed_account})."
+  fi
+  STRAIKER_AWS_ACCOUNT_ID="${_fed_account}"
+  STRAIKER_BOUND_ARN="arn:${_fed_partition}:sts::${_fed_account}:assumed-role/${_fed_role}/${STRAIKER_BINDING}"
+  # The ARN is the provider's google.subject, which GCP caps at 127 bytes (ASCII here).
+  [[ "${#STRAIKER_BOUND_ARN}" -le 127 ]] || \
+    die "assumed-role ARN is ${#STRAIKER_BOUND_ARN} bytes; google.subject allows 127 (role name too long)."
+  # A per-binding provider leaves the shared straiker-aws provider untouched.
+  [[ "${WIF_PROVIDER_ID_SET}" == 1 ]] || WIF_PROVIDER_ID="straiker-${STRAIKER_BINDING:5:12}"
+  ENABLE_WIF=1; WIF_FROM_CLI=1
+elif [[ "${REMOVE_LEGACY_TRUST}" == 1 ]]; then
+  die "--remove-legacy-trust needs --straiker-binding and --straiker-federation-role-arn."
+fi
+
 # run wraps every mutating call so --dry-run can print it instead of executing. A
 # customer's platform team needs to see the change set before it touches their
 # project; there is no preflight or rollback in a POC script, so "show me first" is
@@ -193,6 +259,17 @@ run_quiet() {
     return 0
   fi
   "$@" >/dev/null
+}
+
+# A just-created service account can take a minute to accept IAM changes, so a failed call is retried before it fails.
+run_quiet_retry() {
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    run_quiet "$@" && return 0
+    [[ "${attempt}" == 6 ]] && return 1
+    echo "  retrying in 10s (the service account may still be propagating)..."
+    sleep 10
+  done
 }
 
 # Credential artefacts go in a private, unpredictable directory. A fixed path under
@@ -413,6 +490,7 @@ if [[ -z "${SKIP_GEMINI}" ]]; then
 fi
 if [[ "${ENABLE_WIF}" == 1 ]]; then
   echo "  Credentials:   WIF only (${WIF_POOL_ID} / ${WIF_PROVIDER_ID})"
+  [[ -n "${STRAIKER_BOUND_ARN}" ]] && echo "  Bound to:      ${STRAIKER_BOUND_ARN}"
 else
   echo "  Credentials:   service account JSON key"
 fi
@@ -433,6 +511,27 @@ if [[ -z "${SKIP_GEMINI}" ]]; then
 fi
 if [[ "${ENABLE_WIF}" == 1 ]]; then
   APIS+=(sts.googleapis.com iamcredentials.googleapis.com)
+fi
+
+# Ascend is opt-in and narrow: its own service account, a role with only the query and session permissions, granted
+# on the named agents only, and trusted only through the binding (never the account-wide trust) or the scanner's key.
+ASCEND_SA_EMAIL=""
+ASCEND_ROLE_ID="straikerAscend"
+if [[ "${ENABLE_ASCEND}" == 1 ]]; then
+  [[ -z "${SKIP_AGENT_PLATFORM}" ]] || die "--enable-ascend needs Agent Platform (drop --skip-agent-platform)."
+  [[ ${#ASCEND_ENGINES[@]} -gt 0 ]] || die "--enable-ascend needs at least one --ascend-engine=LOCATION/ID."
+  for _e in "${ASCEND_ENGINES[@]}"; do
+    [[ "${_e}" =~ ^[a-z]+-[a-z]+[0-9]{1,2}/[0-9]{1,30}$ ]] || \
+      die "--ascend-engine=${_e}: expected LOCATION/ID, e.g. us-central1/4150589599523012608."
+  done
+  [[ "${ASCEND_SA_NAME}" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || die "--ascend-sa-name=${ASCEND_SA_NAME} is not a valid service account name."
+  [[ "${ASCEND_SA_NAME}" != "${SA_NAME}" ]] || die "--ascend-sa-name must differ from the scanner's --sa-name: Ascend gets its own account."
+  if [[ "${ENABLE_WIF}" == 1 && -z "${STRAIKER_BOUND_ARN}" ]]; then
+    die "--enable-ascend with Workload Identity Federation needs --straiker-binding: Ascend is never granted to the account-wide trust."
+  fi
+  command -v python3 >/dev/null 2>&1 || die "--enable-ascend needs python3 to merge each agent's IAM policy."
+  command -v curl >/dev/null 2>&1 || die "--enable-ascend needs curl."
+  ASCEND_SA_EMAIL="${ASCEND_SA_NAME}@${HOME_PROJECT}.iam.gserviceaccount.com"
 fi
 
 echo "[1] Enabling required APIs in ${HOME_PROJECT}..."
@@ -697,10 +796,17 @@ if [[ "${ENABLE_WIF}" == 1 ]]; then
       --display-name="Straiker Scanner" \
       --project="${HOME_PROJECT}"
   fi
-  # google.subject must be ≤127 bytes. assertion.arn often exceeds that (EKS Pod Identity,
-  # long IAM role paths). Map a short subject; keep full ARN on attribute.aws_arn for auditing.
-  _WIF_ATTR_MAP='google.subject=assertion.account,attribute.aws_account=assertion.account,attribute.aws_arn=assertion.arn'
-  _WIF_ATTR_COND="assertion.arn.contains(':assumed-role/')"
+  if [[ -n "${STRAIKER_BOUND_ARN}" ]]; then
+    # Bound mode: the subject is the exact session ARN (length checked at startup) and
+    # the condition admits only that session.
+    _WIF_ATTR_MAP='google.subject=assertion.arn,attribute.aws_account=assertion.account,attribute.aws_arn=assertion.arn'
+    _WIF_ATTR_COND="assertion.arn == '${STRAIKER_BOUND_ARN}'"
+  else
+    # google.subject must be ≤127 bytes. assertion.arn often exceeds that (EKS Pod Identity,
+    # long IAM role paths). Map a short subject; keep full ARN on attribute.aws_arn for auditing.
+    _WIF_ATTR_MAP='google.subject=assertion.account,attribute.aws_account=assertion.account,attribute.aws_arn=assertion.arn'
+    _WIF_ATTR_COND="assertion.arn.contains(':assumed-role/')"
+  fi
   WIF_PROVIDER_EXISTED=0
   if gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER_ID}" \
     --location=global \
@@ -773,10 +879,17 @@ if [[ "${ENABLE_WIF}" == 1 ]]; then
       die "existing WIF provider left unchanged"
     fi
   fi
+  _WIF_POOL_PATH="iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}"
+  _LEGACY_MEMBER="principalSet://${_WIF_POOL_PATH}/attribute.aws_account/${STRAIKER_AWS_ACCOUNT_ID}"
+  if [[ -n "${STRAIKER_BOUND_ARN}" ]]; then
+    _WIF_MEMBER="principal://${_WIF_POOL_PATH}/subject/${STRAIKER_BOUND_ARN}"
+  else
+    _WIF_MEMBER="${_LEGACY_MEMBER}"
+  fi
   echo "  binding workloadIdentityUser on ${SA_EMAIL}"
-  if ! run_quiet gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
+  if ! run_quiet_retry gcloud iam service-accounts add-iam-policy-binding "${SA_EMAIL}" \
     --role="roles/iam.workloadIdentityUser" \
-    --member="principalSet://iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/attribute.aws_account/${STRAIKER_AWS_ACCOUNT_ID}" \
+    --member="${_WIF_MEMBER}" \
     --project="${HOME_PROJECT}" \
     --quiet; then
     cat >&2 <<'ERR'
@@ -795,6 +908,40 @@ See also: straiker-onboarding-prerequisites.md (What You Need / IAM permissions)
 ERR
     exit 1
   fi
+  if [[ -n "${STRAIKER_BOUND_ARN}" ]]; then
+    # The account-wide grant is never removed silently: another Straiker integration on
+    # this shared service account may still authenticate through it.
+    _has_legacy=0
+    while IFS='|' read -r _role _member; do
+      if [[ "${_role}" == "roles/iam.workloadIdentityUser" && "${_member}" == "${_LEGACY_MEMBER}" ]]; then
+        _has_legacy=1
+      fi
+    done < <(gcloud iam service-accounts get-iam-policy "${SA_EMAIL}" --project="${HOME_PROJECT}" \
+      --flatten='bindings[].members' \
+      --format='value[separator="|"](bindings.role,bindings.members)' 2>/dev/null || true)
+    if [[ "${_has_legacy}" -eq 1 && "${REMOVE_LEGACY_TRUST}" == 1 ]]; then
+      echo "  removing the account-wide grant (--remove-legacy-trust): ${_LEGACY_MEMBER}"
+      run_quiet gcloud iam service-accounts remove-iam-policy-binding "${SA_EMAIL}" \
+        --role="roles/iam.workloadIdentityUser" \
+        --member="${_LEGACY_MEMBER}" \
+        --project="${HOME_PROJECT}" \
+        --quiet
+    elif [[ "${_has_legacy}" -eq 1 ]]; then
+      LEGACY_TRUST_KEPT=1
+      echo ""
+      echo "  WARNING: ${SA_EMAIL} still grants roles/iam.workloadIdentityUser to"
+      echo "    ${_LEGACY_MEMBER}"
+      echo "  which lets ANY role in Straiker's AWS account impersonate it. Once this bound"
+      echo "  integration works, and no other Straiker GCP integration on this service account"
+      echo "  still uses the account-wide trust, remove it (or re-run with --remove-legacy-trust):"
+      printf '   '; printf ' %q' gcloud iam service-accounts remove-iam-policy-binding "${SA_EMAIL}" \
+        --role="roles/iam.workloadIdentityUser" --member="${_LEGACY_MEMBER}" \
+        --project="${HOME_PROJECT}"; printf '\n'
+      echo ""
+    elif [[ "${REMOVE_LEGACY_TRUST}" == 1 ]]; then
+      echo "  no account-wide grant on ${SA_EMAIL}; nothing to remove"
+    fi
+  fi
   echo "  writing WIF credential config to ${WIF_CRED_CONFIG_OUT}"
   run gcloud iam workload-identity-pools create-cred-config \
     "projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/providers/${WIF_PROVIDER_ID}" \
@@ -806,6 +953,86 @@ ERR
   chmod 600 "${WIF_CRED_CONFIG_OUT}" 2>/dev/null || true
 else
   echo "[7] Skipping Workload Identity Federation (JSON key mode)."
+fi
+
+# ── [7b] Ascend (opt-in) ─────────────────────────────────────────────────────
+# Read-modify-write of one agent's IAM policy, adding MEMBER to ROLE. gcloud has no reasoning-engine IAM command, so
+# this uses the REST API; the merge keeps every existing binding and fails on a concurrent change (etag).
+grant_on_engine() {
+  local loc="$1" eid="$2" role="$3" member="$4" base token policy merged code
+  base="https://${loc}-aiplatform.googleapis.com/v1beta1/projects/${HOME_PROJECT}/locations/${loc}/reasoningEngines/${eid}"
+  if [[ "${DRY_RUN}" == 1 ]]; then
+    echo "  DRY-RUN: grant ${role} to ${member} on ${base#https://}"
+    return 0
+  fi
+  token="$(gcloud auth print-access-token)"
+  policy="$(curl -sS -f -X POST "${base}:getIamPolicy" -H "Authorization: Bearer ${token}" \
+    -H 'Content-Type: application/json' -d '{"options":{"requestedPolicyVersion":3}}')" || \
+    die "could not read the IAM policy of ${loc}/${eid} (does the agent exist, and may you get its IAM policy?)."
+  merged="$(ROLE="${role}" MEMBER="${member}" python3 -c '
+import json, os, sys
+p = json.load(sys.stdin)
+for b in p.setdefault("bindings", []):
+    if b.get("role") == os.environ["ROLE"] and "condition" not in b:
+        if os.environ["MEMBER"] not in b.setdefault("members", []):
+            b["members"].append(os.environ["MEMBER"])
+        break
+else:
+    p["bindings"].append({"role": os.environ["ROLE"], "members": [os.environ["MEMBER"]]})
+p["version"] = max(int(p.get("version", 1)), 1)
+print(json.dumps({"policy": p}))
+' <<<"${policy}")"
+  code="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "${base}:setIamPolicy" \
+    -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' -d "${merged}")"
+  [[ "${code}" == 200 ]] || return 1
+}
+
+# A just-created service account can take a minute to be accepted as a policy member, so a grant is retried.
+grant_on_engine_retry() {
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    grant_on_engine "$@" && return 0
+    [[ "${attempt}" == 6 ]] && die "setting the IAM policy of $1/$2 failed after retries."
+    echo "  retrying in 10s (the service account may still be propagating)..."
+    sleep 10
+  done
+}
+
+if [[ "${ENABLE_ASCEND}" == 1 ]]; then
+  echo "[7b] Configuring Ascend (${ASCEND_SA_EMAIL})..."
+  if gcloud iam service-accounts describe "${ASCEND_SA_EMAIL}" --project="${HOME_PROJECT}" >/dev/null 2>&1; then
+    echo "  (service account exists, reusing)"
+  else
+    run gcloud iam service-accounts create "${ASCEND_SA_NAME}" \
+      --display-name="Straiker Ascend" \
+      --description="Straiker Ascend red-teams the agents granted to this account; nothing else." \
+      --project="${HOME_PROJECT}"
+  fi
+  _ascend_perms="aiplatform.reasoningEngines.get,aiplatform.reasoningEngines.query,aiplatform.sessions.create,aiplatform.sessions.get,aiplatform.sessions.run,aiplatform.sessions.delete,aiplatform.sessionEvents.list"
+  if gcloud iam roles describe "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" >/dev/null 2>&1; then
+    run_quiet gcloud iam roles update "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" \
+      --permissions="${_ascend_perms}" --quiet
+  else
+    run_quiet gcloud iam roles create "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" \
+      --title="Straiker Ascend" --description="Query an agent and manage its sessions; nothing else." \
+      --permissions="${_ascend_perms}" --stage=GA --quiet
+  fi
+  for _e in "${ASCEND_ENGINES[@]}"; do
+    echo "  granting ${ASCEND_ROLE_ID} on ${_e}"
+    grant_on_engine_retry "${_e%%/*}" "${_e#*/}" "projects/${HOME_PROJECT}/roles/${ASCEND_ROLE_ID}" "serviceAccount:${ASCEND_SA_EMAIL}"
+  done
+  if [[ "${ENABLE_WIF}" == 1 ]]; then
+    _ascend_member="principal://iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/subject/${STRAIKER_BOUND_ARN}"
+    _ascend_role="roles/iam.workloadIdentityUser"
+  else
+    # Key mode: Straiker mints Ascend tokens by impersonating this account with the scanner's key.
+    _ascend_member="serviceAccount:${SA_EMAIL}"
+    _ascend_role="roles/iam.serviceAccountTokenCreator"
+  fi
+  echo "  trusting ${_ascend_role} on ${ASCEND_SA_EMAIL}"
+  run_quiet_retry gcloud iam service-accounts add-iam-policy-binding "${ASCEND_SA_EMAIL}" \
+    --role="${_ascend_role}" --member="${_ascend_member}" --project="${HOME_PROJECT}" --quiet || \
+    die "could not grant ${_ascend_role} on ${ASCEND_SA_EMAIL} (needs iam.serviceAccounts.setIamPolicy)."
 fi
 
 # ── [8] Service account JSON key (when not WIF) ─────────────────────────────
@@ -877,6 +1104,9 @@ fi
 echo "==================== Enter these in the Straiker UI ===================="
 echo "  GCP project ID:        ${PROJECT_ID}"
 echo "  Service account:       ${SA_EMAIL}"
+if [[ -n "${ASCEND_SA_EMAIL}" ]]; then
+  echo "  Ascend service account: ${ASCEND_SA_EMAIL}"
+fi
 if [[ -n "${TELEMETRY_BUCKET}" ]]; then
   BREF="${TELEMETRY_BUCKET#gs://}"; BREF="${BREF%%/*}"
   echo "  GCS telemetry bucket:  ${BREF}"
@@ -898,6 +1128,15 @@ echo "    Keep it out of tickets, chat and shared logs; delete it once onboarded
 echo "      rm -f ${CRED_PATH}"
 echo "======================================================================="
 echo ""
+if [[ -n "${STRAIKER_BOUND_ARN}" ]]; then
+  echo "Straiker binding: ${STRAIKER_BINDING}"
+  echo "  It ties this project to your Straiker account: the bound grant admits only the"
+  echo "  Straiker session that carries this binding."
+  if [[ "${LEGACY_TRUST_KEPT}" -eq 1 ]]; then
+    echo "  The account-wide grant warned about in the WIF step still applies until you remove it."
+  fi
+  echo ""
+fi
 if [[ -z "${SKIP_AGENT_PLATFORM}" ]]; then
   echo "Reminder (Agent Platform): set GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true and"
   echo "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true on your ADK agents — see prerequisites."
