@@ -58,7 +58,7 @@ STRAIKER_BOUND_ARN=""         # bound mode: the one assumed-role session ARN tru
 REMOVE_LEGACY_TRUST=0
 ENABLE_ASCEND=0
 ASCEND_SA_NAME="straiker-ascend"
-ASCEND_ENGINES=()             # <location>/<engine id>: the agents Ascend may query
+ASCEND_ENGINES=()             # <location>/<engine id>: limit Ascend to these agents; empty = every agent in the project
 LEGACY_TRUST_KEPT=0
 DRY_RUN=0
 ALLOW_SA_KEY=0
@@ -137,12 +137,13 @@ Usage:
                                      with the model-logs script, and rewriting a provider
                                      another integration uses breaks its auth.
 
-  Ascend (optional; lets Straiker red-team the agents you name, nothing else):
+  Ascend (optional; lets Straiker red-team your Agent Engines, nothing else):
     --enable-ascend                  create a separate Ascend service account, trusted only
                                      through the Straiker binding (or, with a key, the scanner
-                                     service account), with a minimal role on each named agent
-    --ascend-engine=LOCATION/ID      repeatable: an Agent Engine (reasoning engine) Ascend may
-                                     query, e.g. us-central1/4150589599523012608
+                                     service account), with a minimal role on every Agent
+                                     Engine in the project (each one discovery finds)
+    --ascend-engine=LOCATION/ID      repeatable: limit Ascend to these Agent Engines (reasoning
+                                     engines) instead, e.g. us-central1/4150589599523012608
     --ascend-sa-name=NAME            default: straiker-ascend
 
   Other:
@@ -513,14 +514,13 @@ if [[ "${ENABLE_WIF}" == 1 ]]; then
   APIS+=(sts.googleapis.com iamcredentials.googleapis.com)
 fi
 
-# Ascend is opt-in and narrow: its own service account, a role with only the query and session permissions, granted
-# on the named agents only, and trusted only through the binding (never the account-wide trust) or the scanner's key.
+# Ascend is opt-in and narrow: its own service account, a role with only the query and session permissions (on the
+# project, or on the named agents only), trusted only through the binding (never the account-wide trust) or the scanner's key.
 ASCEND_SA_EMAIL=""
 ASCEND_ROLE_ID="straikerAscend"
 if [[ "${ENABLE_ASCEND}" == 1 ]]; then
   [[ -z "${SKIP_AGENT_PLATFORM}" ]] || die "--enable-ascend needs Agent Platform (drop --skip-agent-platform)."
-  [[ ${#ASCEND_ENGINES[@]} -gt 0 ]] || die "--enable-ascend needs at least one --ascend-engine=LOCATION/ID."
-  for _e in "${ASCEND_ENGINES[@]}"; do
+  for _e in ${ASCEND_ENGINES[@]+"${ASCEND_ENGINES[@]}"}; do
     [[ "${_e}" =~ ^[a-z]+-[a-z]+[0-9]{1,2}/[0-9]{1,30}$ ]] || \
       die "--ascend-engine=${_e}: expected LOCATION/ID, e.g. us-central1/4150589599523012608."
   done
@@ -529,8 +529,10 @@ if [[ "${ENABLE_ASCEND}" == 1 ]]; then
   if [[ "${ENABLE_WIF}" == 1 && -z "${STRAIKER_BOUND_ARN}" ]]; then
     die "--enable-ascend with Workload Identity Federation needs --straiker-binding: Ascend is never granted to the account-wide trust."
   fi
-  command -v python3 >/dev/null 2>&1 || die "--enable-ascend needs python3 to merge each agent's IAM policy."
-  command -v curl >/dev/null 2>&1 || die "--enable-ascend needs curl."
+  if [[ ${#ASCEND_ENGINES[@]} -gt 0 ]]; then
+    command -v python3 >/dev/null 2>&1 || die "--ascend-engine needs python3 to merge each agent's IAM policy."
+    command -v curl >/dev/null 2>&1 || die "--ascend-engine needs curl."
+  fi
   ASCEND_SA_EMAIL="${ASCEND_SA_NAME}@${HOME_PROJECT}.iam.gserviceaccount.com"
 fi
 
@@ -1017,10 +1019,19 @@ if [[ "${ENABLE_ASCEND}" == 1 ]]; then
       --title="Straiker Ascend" --description="Query an agent and manage its sessions; nothing else." \
       --permissions="${_ascend_perms}" --stage=GA --quiet
   fi
-  for _e in "${ASCEND_ENGINES[@]}"; do
-    echo "  granting ${ASCEND_ROLE_ID} on ${_e}"
-    grant_on_engine_retry "${_e%%/*}" "${_e#*/}" "projects/${HOME_PROJECT}/roles/${ASCEND_ROLE_ID}" "serviceAccount:${ASCEND_SA_EMAIL}"
-  done
+  if [[ ${#ASCEND_ENGINES[@]} -gt 0 ]]; then
+    for _e in "${ASCEND_ENGINES[@]}"; do
+      echo "  granting ${ASCEND_ROLE_ID} on ${_e}"
+      grant_on_engine_retry "${_e%%/*}" "${_e#*/}" "projects/${HOME_PROJECT}/roles/${ASCEND_ROLE_ID}" "serviceAccount:${ASCEND_SA_EMAIL}"
+    done
+  else
+    echo "  granting ${ASCEND_ROLE_ID} on projects/${HOME_PROJECT} (every Agent Engine in the project)"
+    run_quiet_retry gcloud projects add-iam-policy-binding "${HOME_PROJECT}" \
+      --member="serviceAccount:${ASCEND_SA_EMAIL}" \
+      --role="projects/${HOME_PROJECT}/roles/${ASCEND_ROLE_ID}" \
+      --condition=None --quiet || \
+      die "could not grant ${ASCEND_ROLE_ID} on projects/${HOME_PROJECT} (needs resourcemanager.projects.setIamPolicy)."
+  fi
   if [[ "${ENABLE_WIF}" == 1 ]]; then
     _ascend_member="principal://iam.googleapis.com/projects/${GCP_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/subject/${STRAIKER_BOUND_ARN}"
     _ascend_role="roles/iam.workloadIdentityUser"
