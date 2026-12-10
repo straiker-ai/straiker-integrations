@@ -18,7 +18,7 @@ Two scripts, one per Straiker connection type. Both use the same service account
 | Product | What it does with this access |
 | --- | --- |
 | Discover | Inventories Agent Runtime agents and reads their telemetry; reads Gemini Enterprise activity; reads Vertex AI model request/response logs. |
-| Ascend | Not used. |
+| Ascend | Only with `--enable-ascend`: queries your Agent Engines through their own service account to red-team them, when someone starts an assessment in Straiker. |
 | Defend | Not used. |
 
 ## What it creates in your account
@@ -32,7 +32,7 @@ Both scripts work in a single project and are idempotent (existing resources are
 | Service account `straiker-scanner@<project>.iam.gserviceaccount.com` (`--sa-name`) | The project | The identity Straiker uses. |
 | Credential, one of: **Workload Identity Federation** (default, keyless): pool `<sa-name>-pool`, AWS provider `straiker-aws` trusting the Straiker AWS account ID you are given (attribute condition `assertion.arn.contains(':assumed-role/')`), and `roles/iam.workloadIdentityUser` on the service account for that account; **or** a service-account JSON key, only with `--allow-sa-key` | The project | What Straiker authenticates with. An existing provider whose mapping differs is never rewritten unless you pass `--force-provider-update`. |
 | **Bound mode** (with `--straiker-binding` and `--straiker-federation-role-arn`, which imply `--enable-wif`): instead of the `straiker-aws` provider and account-wide grant, a per-integration AWS provider `straiker-<first 12 hex chars of the binding>` (`--wif-provider-id` overrides) with mapping `google.subject=assertion.arn` and attribute condition `assertion.arn == 'arn:aws:sts::<12 digits>:assumed-role/<federation role name>/<binding>'`, and `roles/iam.workloadIdentityUser` on the service account for exactly that subject (`principal://.../subject/<that ARN>`) | The project | Only the Straiker session that carries your binding can impersonate the service account, rather than any role in Straiker's AWS account. If the service account still has the account-wide grant (`principalSet://.../attribute.aws_account/<12 digits>`) from an earlier run, the script leaves it in place, warns, and prints the `remove-iam-policy-binding` command; `--remove-legacy-trust` removes it. Remove it only once no other integration on the shared service account still relies on it. The provider condition and principal grant were verified live; the scripts' bound mode has been checked with `--dry-run` only. |
-| **Ascend** (only with `--enable-ascend`): service account `straiker-ascend@<project>.iam.gserviceaccount.com` (`--ascend-sa-name`), custom role `straikerAscend` with `aiplatform.reasoningEngines.{get,query}`, `aiplatform.sessions.{create,get,run,delete}` and `aiplatform.sessionEvents.list`, granted on each `--ascend-engine` only; `roles/iam.workloadIdentityUser` on it for your binding's Straiker session (with a key instead: `roles/iam.serviceAccountTokenCreator` for the scanner service account) | The project; the role binding is on each named agent, not the project | Lets Straiker red-team exactly the agents you name: Straiker mints a one-hour token for this account per assessment, and it can query those agents and nothing else. Without `--enable-ascend` nothing is created and the integration stays Discover-only. Needs bound mode (or a key): Ascend is never granted to the account-wide trust. |
+| **Ascend** (only with `--enable-ascend`): service account `straiker-ascend@<project>.iam.gserviceaccount.com` (`--ascend-sa-name`), custom role `straikerAscend` with `aiplatform.reasoningEngines.{get,query}`, `aiplatform.sessions.{create,get,run,delete}` and `aiplatform.sessionEvents.list`, granted on the project (every Agent Engine in it, including ones you deploy later), or on each `--ascend-engine` only when you name some; `roles/iam.workloadIdentityUser` on it for your binding's Straiker session (with a key instead: `roles/iam.serviceAccountTokenCreator` for the scanner service account) | The project; with `--ascend-engine`, the role binding is on each named agent instead of the project | Lets Straiker red-team the agents discovery finds, or only the ones you name: Straiker mints a one-hour token for this account per assessment, and it can query those agents and manage their sessions, and nothing else. Without `--enable-ascend` nothing is created and the integration stays Discover-only. Needs bound mode (or a key): Ascend is never granted to the account-wide trust. |
 | A credential file (WIF config or JSON key) | A new private `mktemp` directory (mode 0700, file 0600) on your machine | Uploaded in the Straiker console. The scripts print its path, not its contents; delete it after onboarding. |
 
 **`setup.sh`** (Gemini Enterprise & Agent Runtime)
@@ -115,7 +115,7 @@ Main flags (`--help` lists all):
 | `--telemetry-bucket=NAME` | `setup.sh` | Use an existing bucket instead. |
 | `--gemini-location=LOC`, `--engine-id=ID` (repeatable), `--skip-gemini`, `--skip-agent-platform` | `setup.sh` | Gemini scope. |
 | `--agent-platform-log-root`, `--gemini-log-root` | `setup.sh` | Only if your sink nests logs under a folder. |
-| `--enable-ascend`, `--ascend-engine=LOCATION/ID` (repeatable), `--ascend-sa-name=NAME` | `setup.sh` | Ascend's own service account and the agents it may query; needs bound mode or a key. |
+| `--enable-ascend`, `--ascend-engine=LOCATION/ID` (repeatable), `--ascend-sa-name=NAME` | `setup.sh` | Ascend's own service account, on every Agent Engine in the project or only the named ones; needs bound mode or a key. |
 | `--bq-locations=a,b` (required), `--bq-dataset=PREFIX`, `--bq-table=NAME`, `--create-datasets` | model logs | BigQuery layout. Gemini models served from the `global` endpoint (Gemini 3) log only to a multi-region dataset: include `us` or `eu`. |
 | `--dry-run`, `--non-interactive` | both | Print mutations only; never prompt. |
 
@@ -157,7 +157,13 @@ gcloud iam service-accounts delete straiker-scanner@my-project.iam.gserviceaccou
 gcloud iam workload-identity-pools delete straiker-scanner-pool --location=global --project=my-project
 gcloud logging sinks delete agent-engine-gcs-sink --project=my-project
 gcloud logging sinks delete gemini-enterprise-gcs-sink --project=my-project
+gcloud iam service-accounts delete straiker-ascend@my-project.iam.gserviceaccount.com
+gcloud iam roles delete straikerAscend --project=my-project
 ```
+
+To limit Ascend to named agents after a project-wide run, re-run with `--ascend-engine` and remove
+the project binding:
+`gcloud projects remove-iam-policy-binding my-project --member=serviceAccount:straiker-ascend@my-project.iam.gserviceaccount.com --role=projects/my-project/roles/straikerAscend`.
 
 Deleting the service account leaves its project IAM bindings as `deleted:` members; remove them
 with `gcloud projects remove-iam-policy-binding`. The bucket, BigQuery datasets, enabled APIs and
