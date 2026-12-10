@@ -158,8 +158,12 @@ gcloud iam workload-identity-pools delete straiker-scanner-pool --location=globa
 gcloud logging sinks delete agent-engine-gcs-sink --project=my-project
 gcloud logging sinks delete gemini-enterprise-gcs-sink --project=my-project
 gcloud iam service-accounts delete straiker-ascend@my-project.iam.gserviceaccount.com
-gcloud iam roles delete straikerAscend --project=my-project
 ```
+
+Keep the `straikerAscend` role: with no bindings it grants nothing, and a deleted role can be
+restored for only 7 days, then blocks its ID until about 44 days after deletion, so setup can't
+recreate it in between. Delete it only if you won't onboard this project again soon:
+`gcloud iam roles delete straikerAscend --project=my-project`.
 
 To limit Ascend to named agents after a project-wide run, re-run with `--ascend-engine` and remove
 the project binding:
@@ -169,6 +173,10 @@ Deleting the service account leaves its project IAM bindings as `deleted:` membe
 with `gcloud projects remove-iam-policy-binding`. The bucket, BigQuery datasets, enabled APIs and
 the Gemini `observabilityConfig` hold your data or serve other uses, so remove them only if nothing
 else needs them. Remove the integration in the Straiker console too.
+
+Google Cloud keeps a deleted pool or provider for 30 days and blocks a new one with the same ID
+meanwhile. If you re-run setup in that window, the scripts restore the pool, provider and (within
+its 7 days) the role, then reapply their settings.
 
 ## Related
 
