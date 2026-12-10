@@ -473,9 +473,16 @@ fi
 # ── WIF ──
 if [[ "${ENABLE_WIF}" == 1 ]]; then
   echo "[6] Configuring Workload Identity Federation..."
-  if gcloud iam workload-identity-pools describe "${WIF_POOL_ID}" \
-    --location=global --project="${HOME_PROJECT}" >/dev/null 2>&1; then
-    echo "  pool ${WIF_POOL_ID} already exists (reusing)"
+  if _pool_state="$(gcloud iam workload-identity-pools describe "${WIF_POOL_ID}" \
+    --location=global --project="${HOME_PROJECT}" --format='value(state)' 2>/dev/null)"; then
+    # A deleted pool lingers for 30 days, blocks a new one with its ID, and admits no one.
+    if [[ "${_pool_state}" == DELETED ]]; then
+      echo "  pool ${WIF_POOL_ID} was deleted recently; restoring it"
+      run gcloud iam workload-identity-pools undelete "${WIF_POOL_ID}" \
+        --location=global --project="${HOME_PROJECT}"
+    else
+      echo "  pool ${WIF_POOL_ID} already exists (reusing)"
+    fi
   else
     run gcloud iam workload-identity-pools create "${WIF_POOL_ID}" \
       --location=global \
@@ -494,11 +501,17 @@ if [[ "${ENABLE_WIF}" == 1 ]]; then
   fi
 
   WIF_PROVIDER_EXISTED=0
-  if gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER_ID}" \
+  if _provider_state="$(gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER_ID}" \
     --location=global \
     --workload-identity-pool="${WIF_POOL_ID}" \
-    --project="${HOME_PROJECT}" >/dev/null 2>&1; then
-    echo "  provider ${WIF_PROVIDER_ID} already exists"
+    --project="${HOME_PROJECT}" --format='value(state)' 2>/dev/null)"; then
+    if [[ "${_provider_state}" == DELETED ]]; then
+      echo "  provider ${WIF_PROVIDER_ID} was deleted recently; restoring it"
+      run gcloud iam workload-identity-pools providers undelete "${WIF_PROVIDER_ID}" \
+        --location=global --workload-identity-pool="${WIF_POOL_ID}" --project="${HOME_PROJECT}"
+    else
+      echo "  provider ${WIF_PROVIDER_ID} already exists"
+    fi
     WIF_PROVIDER_EXISTED=1
   else
     run gcloud iam workload-identity-pools providers create-aws "${WIF_PROVIDER_ID}" \

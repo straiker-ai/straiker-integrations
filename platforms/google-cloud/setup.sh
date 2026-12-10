@@ -789,9 +789,16 @@ fi
 # ── [7] Workload Identity Federation (optional) ─────────────────────────────
 if [[ "${ENABLE_WIF}" == 1 ]]; then
   echo "[7] Configuring Workload Identity Federation..."
-  if gcloud iam workload-identity-pools describe "${WIF_POOL_ID}" \
-    --location=global --project="${HOME_PROJECT}" >/dev/null 2>&1; then
-    echo "  pool ${WIF_POOL_ID} already exists"
+  if _pool_state="$(gcloud iam workload-identity-pools describe "${WIF_POOL_ID}" \
+    --location=global --project="${HOME_PROJECT}" --format='value(state)' 2>/dev/null)"; then
+    # A deleted pool lingers for 30 days, blocks a new one with its ID, and admits no one.
+    if [[ "${_pool_state}" == DELETED ]]; then
+      echo "  pool ${WIF_POOL_ID} was deleted recently; restoring it"
+      run gcloud iam workload-identity-pools undelete "${WIF_POOL_ID}" \
+        --location=global --project="${HOME_PROJECT}"
+    else
+      echo "  pool ${WIF_POOL_ID} already exists"
+    fi
   else
     run gcloud iam workload-identity-pools create "${WIF_POOL_ID}" \
       --location=global \
@@ -810,11 +817,17 @@ if [[ "${ENABLE_WIF}" == 1 ]]; then
     _WIF_ATTR_COND="assertion.arn.contains(':assumed-role/')"
   fi
   WIF_PROVIDER_EXISTED=0
-  if gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER_ID}" \
+  if _provider_state="$(gcloud iam workload-identity-pools providers describe "${WIF_PROVIDER_ID}" \
     --location=global \
     --workload-identity-pool="${WIF_POOL_ID}" \
-    --project="${HOME_PROJECT}" >/dev/null 2>&1; then
-    echo "  provider ${WIF_PROVIDER_ID} already exists"
+    --project="${HOME_PROJECT}" --format='value(state)' 2>/dev/null)"; then
+    if [[ "${_provider_state}" == DELETED ]]; then
+      echo "  provider ${WIF_PROVIDER_ID} was deleted recently; restoring it"
+      run gcloud iam workload-identity-pools providers undelete "${WIF_PROVIDER_ID}" \
+        --location=global --workload-identity-pool="${WIF_POOL_ID}" --project="${HOME_PROJECT}"
+    else
+      echo "  provider ${WIF_PROVIDER_ID} already exists"
+    fi
     WIF_PROVIDER_EXISTED=1
   else
     run gcloud iam workload-identity-pools providers create-aws "${WIF_PROVIDER_ID}" \
@@ -1011,13 +1024,20 @@ if [[ "${ENABLE_ASCEND}" == 1 ]]; then
       --project="${HOME_PROJECT}"
   fi
   _ascend_perms="aiplatform.reasoningEngines.get,aiplatform.reasoningEngines.query,aiplatform.sessions.create,aiplatform.sessions.get,aiplatform.sessions.run,aiplatform.sessions.delete,aiplatform.sessionEvents.list"
-  if gcloud iam roles describe "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" >/dev/null 2>&1; then
+  if _role_deleted="$(gcloud iam roles describe "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" --format='value(deleted)' 2>/dev/null)"; then
+    # A deleted role lingers for days and refuses updates until restored.
+    if [[ "${_role_deleted}" == True ]]; then
+      echo "  role ${ASCEND_ROLE_ID} was deleted recently; restoring it"
+      run_quiet gcloud iam roles undelete "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" --quiet || \
+        die "${ASCEND_ROLE_ID} was deleted over 7 days ago, so Google Cloud can neither restore nor recreate it until about 44 days after deletion. Re-run after that."
+    fi
     run_quiet gcloud iam roles update "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" \
       --permissions="${_ascend_perms}" --quiet
   else
     run_quiet gcloud iam roles create "${ASCEND_ROLE_ID}" --project="${HOME_PROJECT}" \
       --title="Straiker Ascend" --description="Query an agent and manage its sessions; nothing else." \
-      --permissions="${_ascend_perms}" --stage=GA --quiet
+      --permissions="${_ascend_perms}" --stage=GA --quiet || \
+      die "could not create ${ASCEND_ROLE_ID} (needs iam.roles.create; a role deleted 7 to 44 days ago also blocks the ID)."
   fi
   if [[ ${#ASCEND_ENGINES[@]} -gt 0 ]]; then
     for _e in "${ASCEND_ENGINES[@]}"; do
