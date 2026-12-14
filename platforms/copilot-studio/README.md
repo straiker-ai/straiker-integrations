@@ -51,7 +51,8 @@ Ascend tests an agent only when you set it up in Copilot Studio:
 Review the agent's other channels when you switch it to No authentication: sharing it with the app
 does not secure a public channel such as the demo website. A Power Platform data policy that blocks
 *Chat without Microsoft Entra ID authentication in Copilot Studio* also blocks Ascend in that
-environment.
+environment. Standard-harness agents cannot be tested this way: Microsoft allows application access
+only to agents on the Microsoft Copilot harness.
 
 ## Prerequisites
 
@@ -60,9 +61,11 @@ environment.
 - Run as an **Application Administrator** or **Cloud Application Administrator** (or a Global
   Administrator): granting an application permission on an API other than Microsoft Graph needs one
   of them.
-- Copilot Studio application (service-to-service) access must be available to your tenant. Microsoft
-  enables it per tenant or environment; if the script reports that the Power Platform API has no
-  `CopilotStudio.Copilots.Invoke` permission, ask your Microsoft account team.
+- Copilot Studio application (service-to-service) access must be available to your tenant and to the
+  agents' environments. Microsoft enables it per tenant or environment, and only for agents on the
+  Microsoft Copilot harness: standard-harness agents accept signed-in users only. If the script
+  reports that the Power Platform API has no `CopilotStudio.Copilots.Invoke` permission, or Ascend
+  reports *App-only S2S access is not enabled for this environment*, ask your Microsoft account team.
 - The Copilot Studio integration in Straiker, with admin consent granted, and its **Set up Ascend**
   step open (it shows the federated credential's issuer and subject).
 

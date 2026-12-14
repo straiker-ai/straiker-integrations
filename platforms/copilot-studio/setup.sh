@@ -276,5 +276,6 @@ Per agent, in Copilot Studio (Ascend tests only agents you set up this way):
   2. Share: add "$APP_NAME" (search for it by name) as a viewer.
   3. Publish the agent.
 A Power Platform data policy that blocks "Chat without Microsoft Entra ID authentication in Copilot
-Studio" also blocks Ascend for that environment.
+Studio" also blocks Ascend for that environment. Microsoft allows application access only to agents
+on the Microsoft Copilot harness, in environments where it is enabled.
 EOF
