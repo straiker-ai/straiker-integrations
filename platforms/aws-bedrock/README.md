@@ -113,7 +113,7 @@ Manager secret (or pass `ExistingSecretArn`). What it creates:
 
 | Resource | What it can do |
 | --- | --- |
-| Interceptor Lambda function and its role | Write its own log group; read the Straiker key secret (and decrypt it through Secrets Manager when you pass an existing secret) |
+| Interceptor Lambda function and its role | Write its own log group; read the Straiker key secret (and decrypt it through Secrets Manager when you pass an existing secret). It sends each tool call and model call to Straiker, with credentials in tool definitions redacted, never request headers |
 | Lambda permission | `bedrock-agentcore.amazonaws.com` may invoke the function, from gateways in this account and Region |
 | Managed policy `...InterceptorInvokePolicy...` | `lambda:InvokeFunction` on the interceptor only; attached to the service role of each gateway in `GatewayIdentifiers` |
 | Attach function and its role (custom resource) | `bedrock-agentcore:GetGateway` and `UpdateGateway` on gateways in this account and Region; `iam:PassRole` of a gateway's own role back to AgentCore; attach or detach **only** the managed policy above (an `iam:PolicyARN` condition) |

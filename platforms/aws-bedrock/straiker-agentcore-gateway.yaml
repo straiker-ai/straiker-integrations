@@ -238,15 +238,17 @@ Resources:
           One Lambda function, attached to a gateway as both its REQUEST and its RESPONSE interceptor
           (interceptor contract version 1.0). It checks the two kinds of traffic a gateway carries:
 
-          * MCP tool calls (``event["mcp"]``). A ``tools/call`` is sent to Straiker as a conversation:
-            the call is an assistant ``tool_use`` named ``mcp__<target>__<tool>``, and its result a
-            ``tool_result``. Other MCP methods (initialize, tools/list, ping, notifications) pass through
-            without a Straiker call.
-          * Model calls to the gateway's inference endpoint (``event["http"]``, base64 bodies). The body
-            is sent to Straiker as the client sent it; the response check appends the model's reply.
+          * MCP tool calls (``event["mcp"]``, or a JSON-RPC ``tools/call`` arriving as HTTP traffic). A
+            call is sent to Straiker as a conversation: the call is an assistant ``tool_use`` named
+            ``mcp__<target>__<tool>``, and its result a ``tool_result``. Other MCP methods (initialize,
+            tools/list, ping, notifications) pass through without a Straiker call.
+          * Model calls (``event["http"]``, base64 bodies): any body that carries a conversation, on any
+            path. The body is sent to Straiker as the client sent it, with credentials in tool definitions
+            redacted; the response check appends the model's reply, streamed or not.
 
           A block on the request side answers the client directly, so the tool or the model is never
-          called. A block on the response side replaces the result before the client sees it.
+          called. A block on the response side replaces the result before the client sees it. A request or
+          response the interceptor cannot read follows FAIL_OPEN, as an outage does.
 
           Environment:
 
@@ -255,6 +257,7 @@ Resources:
             STRAIKER_DETECT_URL          default https://api.prod.straiker.ai/api/v3/detect
             STRAIKER_TIMEOUT_MS          default 8000
             FAIL_OPEN                    "true": let traffic through, unchecked, when Straiker cannot answer
+                                         or the traffic cannot be read
             APPLICATION_NAME             name Straiker files traffic under; default: the gateway's name
             APPLICATION_NAME_BY_CLIENT   optional JSON {"<jwt client_id>": "<name>"}
             MCP_BLOCK_STYLE              "error" (default): JSON-RPC error -32002, as AgentCore Policy
@@ -271,13 +274,17 @@ Resources:
           from __future__ import annotations
 
           import base64
+          import gzip
           import hashlib
           import http.client
           import json
           import os
+          import posixpath
           import re
+          import struct
           import time
           import urllib.parse
+          import zlib
 
           OUT_VERSION = "1.0"
           DETECT_URL = os.environ.get("STRAIKER_DETECT_URL", "https://api.prod.straiker.ai/api/v3/detect")
@@ -287,7 +294,9 @@ Resources:
           FUNCTION_NAME = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "local")
           DEFAULT_BLOCK_TEXT = "This request was blocked by your organization's security policy."
           UNAVAILABLE_TEXT = "The Straiker security check could not be completed, so this call was stopped."
+          UNREADABLE_TEXT = "This call could not be read for the Straiker security check, so it was stopped."
           KEY_TTL_S = 300
+          REDACTED = "[redacted]"
 
 
           def _flag(name: str, default: str = "false") -> bool:
@@ -312,6 +321,10 @@ Resources:
 
           _key: dict = {}
           _conn: http.client.HTTPConnection | None = None
+
+
+          class Unreadable(Exception):
+              """Traffic the interceptor cannot read: handled like an outage (FAIL_OPEN)."""
 
 
           # ------------------------------------------------------------------ Straiker
@@ -358,26 +371,42 @@ Resources:
               raise RuntimeError("unreachable")
 
 
+          def verdict(answer: dict) -> tuple[bool, str | None]:
+              """(block, reason) from either reply shape: the gateway reply (hookSpecificOutput and a
+              straiker block) or the verdict ({action, blocked_by, block_message})."""
+              s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
+              block = ((answer.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"
+                       or bool(s.get("blocked_by")) or answer.get("action") == "block" or bool(answer.get("blocked_by")))
+              return block, answer.get("stopReason") or answer.get("block_message")
+
+
           def check(payload: dict, headers: dict, log: dict) -> tuple[bool, str]:
               """Send one turn to Straiker. Returns (block, reason); applies FAIL_OPEN on any error."""
               t0 = time.time()
               try:
                   answer = _post_detect(payload, headers)
+                  if not isinstance(answer, dict):
+                      raise ValueError("unexpected reply")
               except Exception as exc:  # timeout, DNS, TLS, 5xx, bad JSON: one policy for all
                   log.update(straiker_ms=round((time.time() - t0) * 1000),
                              error="%s: %s" % (type(exc).__name__, str(exc)[:160]))
                   log["decision"] = "fail-open" if FAIL_OPEN else "fail-closed"
                   return (False, "") if FAIL_OPEN else (True, UNAVAILABLE_TEXT)
-              s = answer.get("straiker") or {}
-              block = (answer.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" or bool(
-                  s.get("blocked_by"))
+              block, reason = verdict(answer)
+              s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
               log.update(straiker_ms=round((time.time() - t0) * 1000), decision="block" if block else "allow",
-                         action=s.get("action"), controls=s.get("controls"), blocked_by=s.get("blocked_by"),
-                         turn_id=s.get("turn_id"), events_scored=s.get("events_scored"))
-              return block, (answer.get("stopReason") or DEFAULT_BLOCK_TEXT)
+                         action=s.get("action", answer.get("action")), controls=s.get("controls", answer.get("controls")),
+                         blocked_by=s.get("blocked_by", answer.get("blocked_by")),
+                         turn_id=s.get("turn_id", answer.get("turn_id")), events_scored=s.get("events_scored"))
+              return block, (reason or DEFAULT_BLOCK_TEXT)
 
 
-          # ------------------------------------------------------------------ identity
+          def unreadable(log: dict, why: str) -> tuple[bool, str]:
+              log.update(error="unreadable: " + why, decision="unreadable-pass" if FAIL_OPEN else "unreadable-block")
+              return (False, "") if FAIL_OPEN else (True, UNREADABLE_TEXT)
+
+
+          # ------------------------------------------------------------------ identity and sessions
 
           def _header(headers: dict | None, name: str) -> str | None:
               low = name.lower()
@@ -387,15 +416,20 @@ Resources:
               return None
 
 
-          def _jwt_claims(headers: dict | None) -> dict:
+          def _bearer(headers: dict | None) -> str:
+              auth = _header(headers, "authorization") or ""
+              return auth.split(" ", 1)[1].strip() if auth.lower().startswith("bearer ") else ""
+
+
+          def _jwt_claims(token: str) -> dict:
               """Claims of the inbound bearer token. The gateway's inbound authorizer has verified the
               token before any interceptor runs; this only reads it."""
-              auth = _header(headers, "authorization") or ""
-              parts = auth.split(" ", 1)[1].split(".") if auth.lower().startswith("bearer ") else []
+              parts = token.split(".")
               if len(parts) != 3:
                   return {}
               try:
-                  return json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+                  claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+                  return claims if isinstance(claims, dict) else {}
               except (ValueError, TypeError):
                   return {}
 
@@ -421,15 +455,21 @@ Resources:
               return arn
 
 
-          def identity(request: dict, gateway_arn: str | None) -> dict:
+          def _sigv4_key_id(headers: dict | None) -> str | None:
+              m = re.search(r"Credential=([A-Z0-9]+)/", _header(headers, "authorization") or "")
+              return m.group(1) if m else None
+
+
+          def identity(request: dict, gateway_arn: str | None, request_id: str | None = None) -> dict:
               headers = request.get("headers") or {}
-              claims = _jwt_claims(headers)
+              token = _bearer(headers)
+              claims = _jwt_claims(token)
               client_id = claims.get("client_id") or claims.get("azp") or (
                   claims.get("aud") if isinstance(claims.get("aud"), str) else None)
               user = next((str(claims[f]) for f in ("email", "username", "cognito:username", "preferred_username", "upn")
                            if claims.get(f)), None)
+              principal = ((request.get("context") or {}).get("identity") or {}).get("awsPrincipalArn")
               if not user:
-                  principal = ((request.get("context") or {}).get("identity") or {}).get("awsPrincipalArn")
                   if principal:
                       user = principal_user(principal)                  # AWS_IAM inbound authorization
                   elif claims.get("sub") and claims.get("sub") != client_id:
@@ -439,7 +479,11 @@ Resources:
               session = (_header(headers, "mcp-session-id") or _header(headers, "x-claude-code-session-id")
                          or _header(headers, "x-session-id") or _header(headers, "session-id"))
               if not session:
-                  seed = "%s|%s|%s" % (claims.get("sub"), claims.get("iat"), claims.get("jti") or claims.get("origin_jti"))
+                  # One session per credential: the bearer token, or the SigV4 credentials (the access key
+                  # id of temporary credentials changes with each credential session). Hashed, never sent.
+                  key_id = _sigv4_key_id(headers)
+                  seed = token or ("%s|%s" % (principal, key_id) if key_id else None)
+                  seed = seed or "request|%s" % request_id               # nothing stable: one per request
                   session = "agc-" + hashlib.sha256(seed.encode()).hexdigest()[:24]
               name = NAME_BY_CLIENT.get(str(client_id)) if client_id else None
               name = name or APPLICATION_NAME or gateway_name(gateway_arn) or "agentcore-gateway"
@@ -447,6 +491,10 @@ Resources:
 
 
           # ------------------------------------------------------------------ MCP
+
+          def _is_tools_call(rpc) -> bool:
+              return isinstance(rpc, dict) and str(rpc.get("method", "")).strip().lower() == "tools/call"
+
 
           def _tool_names(gateway_tool: str, gateway: str | None) -> tuple[str, str, str]:
               """AgentCore names a target's tool `<target>___<tool>`: the target is the MCP server. The
@@ -463,23 +511,35 @@ Resources:
               return "toolu_" + hashlib.sha256(seed.encode()).hexdigest()[:24]
 
 
-          def _result_blocks(result: dict) -> list:
-              """MCP CallToolResult content as tool_result text blocks, MAX_RESULT_CHARS in total."""
-              blocks, used = [], 0
-              content = result.get("content") or []
-              if not content and result.get("structuredContent") is not None:
-                  content = [{"type": "text", "text": json.dumps(result["structuredContent"])}]
-              for item in content:
+          def _content_texts(result: dict) -> list:
+              """Every readable part of an MCP CallToolResult (or a JSON-RPC error turned into one)."""
+              texts = []
+              for item in result.get("content") or []:
                   if not isinstance(item, dict):
                       continue
-                  if item.get("type") == "text":
-                      text = str(item.get("text", ""))
-                  elif item.get("type") == "resource":
+                  kind = item.get("type")
+                  if kind == "text":
+                      texts.append(str(item.get("text", "")))
+                  elif kind == "resource":
                       res = item.get("resource") or {}
-                      text = str(res.get("text") or "[resource %s]" % res.get("uri", ""))
+                      texts.append(str(res.get("text") if res.get("text") is not None else "[resource %s]" % res.get("uri", "")))
+                  elif kind == "resource_link":
+                      texts.append(" ".join(str(item.get(k)) for k in ("name", "title", "description", "uri") if item.get(k)))
                   else:
-                      text = "[%s content]" % item.get("type")
-                  text = text[:max(0, MAX_RESULT_CHARS - used)]
+                      texts.append("[%s content]" % kind)  # images and audio are not readable as text
+              if result.get("structuredContent") is not None:
+                  texts.append(json.dumps(result["structuredContent"]))
+              return texts
+
+
+          def _result_blocks(result: dict, log: dict) -> list:
+              """Tool-result text blocks, MAX_RESULT_CHARS in total."""
+              blocks, used = [], 0
+              for text in _content_texts(result):
+                  room = MAX_RESULT_CHARS - used
+                  if room <= 0 or len(text) > room:
+                      log["truncated"] = True
+                  text = text[:max(0, room)]
                   if not text:
                       break
                   used += len(text)
@@ -487,9 +547,10 @@ Resources:
               return blocks
 
 
-          def _mcp_turn(rpc: dict, ident: dict, result: dict | None = None) -> dict:
-              params = rpc.get("params") or {}
-              gateway_tool, args = str(params.get("name", "")), params.get("arguments") or {}
+          def _mcp_turn(rpc: dict, ident: dict, log: dict, result: dict | None = None) -> dict:
+              params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
+              gateway_tool = str(params.get("name", ""))
+              args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
               server, tool, name = _tool_names(gateway_tool, ident.get("gateway"))
               tid = _tool_use_id(ident["session"], rpc.get("id"), gateway_tool, args)
               if result is not None and RESULT_SCAN == "pair":
@@ -499,7 +560,7 @@ Resources:
               messages = [{"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": args}]}]
               if result is not None:
                   messages.append({"role": "user", "content": [{
-                      "type": "tool_result", "tool_use_id": tid, "content": _result_blocks(result),
+                      "type": "tool_result", "tool_use_id": tid, "content": _result_blocks(result, log),
                       "is_error": bool(result.get("isError"))}]})
               return {"messages": messages,
                       "tools": [{"name": name, "description": "MCP tool %s on server %s" % (tool, server),
@@ -507,7 +568,22 @@ Resources:
                       "session_id": ident["session"], "user_name": ident["user"]}
 
 
-          def _mcp_block(rpc: dict, reason: str, phase: str, protocol: str | None) -> dict:
+          def _result_of(body) -> dict | None:
+              """The CallToolResult in a response, or a JSON-RPC error as an error result."""
+              if not isinstance(body, dict):
+                  return None
+              if isinstance(body.get("result"), dict):
+                  return body["result"]
+              if isinstance(body.get("error"), dict):
+                  err = body["error"]
+                  text = str(err.get("message", ""))
+                  if err.get("data") is not None:
+                      text += " " + json.dumps(err["data"])
+                  return {"content": [{"type": "text", "text": text}], "isError": True}
+              return None
+
+
+          def _block_body(rpc: dict, reason: str, phase: str, protocol: str | None) -> dict:
               """A block in the gateway's own terms. AgentCore Policy denies a tool call with JSON-RPC
               error -32002 "Tool Execution Denied: ..." and a tool's output with "Output blocked by
               policy: ..."; -20001 replaces -32002 from MCP protocol version 2026-07-28."""
@@ -515,13 +591,15 @@ Resources:
               message = "%s: %s" % (label, reason)
               marker = {"straiker": {"decision": "block", "phase": phase}}
               if MCP_BLOCK_STYLE == "result":
-                  body = {"jsonrpc": "2.0", "id": rpc.get("id"), "result": {
+                  return {"jsonrpc": "2.0", "id": rpc.get("id"), "result": {
                       "content": [{"type": "text", "text": message}], "isError": True, "_meta": marker}}
-              else:
-                  code = -20001 if (protocol or "") >= "2026-07-28" else -32002
-                  body = {"jsonrpc": "2.0", "id": rpc.get("id"), "error": {"code": code, "message": message, "data": marker}}
-              return {"interceptorOutputVersion": OUT_VERSION,
-                      "mcp": {"transformedGatewayResponse": {"statusCode": 200, "body": body}}}
+              code = -20001 if (protocol or "") >= "2026-07-28" else -32002
+              return {"jsonrpc": "2.0", "id": rpc.get("id"), "error": {"code": code, "message": message, "data": marker}}
+
+
+          def _mcp_block(rpc: dict, reason: str, phase: str, protocol: str | None) -> dict:
+              return {"interceptorOutputVersion": OUT_VERSION, "mcp": {"transformedGatewayResponse": {
+                  "statusCode": 200, "body": _block_body(rpc, reason, phase, protocol)}}}
 
 
           def _own_block(body) -> bool:
@@ -532,6 +610,8 @@ Resources:
 
 
           def _parse(body):
+              if isinstance(body, (bytes, bytearray)):
+                  body = body.decode("utf-8", "replace")
               if isinstance(body, str):
                   try:
                       return json.loads(body)
@@ -540,12 +620,47 @@ Resources:
               return body
 
 
-          def handle_mcp(mcp: dict, gateway_arn: str | None, log: dict) -> dict:
+          def _sse_last_json(text: str):
+              datas = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+              for data in reversed(datas):
+                  try:
+                      return json.loads(data)
+                  except ValueError:
+                      continue
+              return None
+
+
+          def check_tool_call(rpc: dict, request: dict, phase: str, response_body, gateway_arn, request_id, log):
+              """(block, reason, block body) for one tools/call, request or response side."""
+              protocol = _header(request.get("headers"), "mcp-protocol-version")
+              ident = identity(request, gateway_arn, request_id)
+              log.update(user=ident["user"], session=ident["session"], agent=ident["agent"],
+                         tool=str((rpc.get("params") or {}).get("name") if isinstance(rpc.get("params"), dict) else None))
+              headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": ident["session"]}
+              if phase == "request":
+                  block, reason = check(_mcp_turn(rpc, ident, log), headers, log)
+              else:
+                  body = response_body
+                  if isinstance(body, str):
+                      body = _sse_last_json(body) if "data:" in body else body
+                  if _own_block(body):
+                      log["decision"] = "pass-own-block"
+                      return False, "", None
+                  result = _result_of(body)
+                  if result is None:
+                      block, reason = unreadable(log, "tool response")
+                  else:
+                      block, reason = check(_mcp_turn(rpc, ident, log, result), {**headers, "X-Straiker-Phase": "response-sync"}, log)
+              return block, reason, (_block_body(rpc, reason, phase, protocol) if block else None)
+
+
+          def handle_mcp(mcp: dict, gateway_arn: str | None, request_id: str | None, log: dict) -> dict:
               request = mcp.get("gatewayRequest") or {}
               response = mcp.get("gatewayResponse")
               phase = "request" if response is None else "response"
-              rpc = _parse(request.get("body"))
-              log.update(phase=phase, method=rpc.get("method") if isinstance(rpc, dict) else type(rpc).__name__)
+              raw = request.get("body")
+              rpc = _parse(raw)
+              log.update(phase=phase, method=str(rpc.get("method"))[:60] if isinstance(rpc, dict) else type(rpc).__name__)
               protocol = _header(request.get("headers"), "mcp-protocol-version")
 
               def passthrough():
@@ -557,59 +672,74 @@ Resources:
 
               if isinstance(rpc, list):
                   # A JSON-RPC batch could carry a tools/call past a per-message check.
-                  if phase == "request" and any(isinstance(m, dict) and m.get("method") == "tools/call" for m in rpc):
+                  if phase == "request" and any(_is_tools_call(m) for m in rpc):
                       log["decision"] = "block-batch"
-                      return _mcp_block({"id": None}, "Batched tool calls are not allowed through this gateway.",
-                                        phase, protocol)
+                      return _mcp_block({"id": None}, "Batched tool calls are not allowed through this gateway.", phase, protocol)
                   log["decision"] = "pass"
                   return passthrough()
-              if not isinstance(rpc, dict) or rpc.get("method") != "tools/call":
+              if not isinstance(rpc, dict):
+                  if raw is None and phase == "response":  # e.g. the answer to a notification: nothing to read
+                      log["decision"] = "pass"
+                      return passthrough()
+                  block, reason = unreadable(log, "MCP %s body" % phase)
+                  return _mcp_block({"id": None}, reason, phase, protocol) if block else passthrough()
+              if not _is_tools_call(rpc):
                   log["decision"] = "pass"
                   return passthrough()
-
-              ident = identity(request, gateway_arn)
-              log.update(user=ident["user"], session=ident["session"], agent=ident["agent"],
-                         tool=str((rpc.get("params") or {}).get("name")))
-              headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": ident["session"]}
-              if phase == "request":
-                  block, reason = check(_mcp_turn(rpc, ident), headers, log)
-                  return _mcp_block(rpc, reason, phase, protocol) if block else passthrough()
-
-              body = _parse(response.get("body"))
-              if _own_block(body):
-                  log["decision"] = "pass-own-block"
+              block, reason, body = check_tool_call(rpc, request, phase, _parse(response.get("body")) if response else None,
+                                                    gateway_arn, request_id, log)
+              if not block:
                   return passthrough()
-              result = body.get("result") if isinstance(body, dict) else None
-              if not isinstance(result, dict):
-                  log["decision"] = "pass-no-result"
-                  return passthrough()
-              block, reason = check(_mcp_turn(rpc, ident, result), {**headers, "X-Straiker-Phase": "response-sync"}, log)
-              return _mcp_block(rpc, reason, phase, protocol) if block else passthrough()
+              return {"interceptorOutputVersion": OUT_VERSION, "mcp": {"transformedGatewayResponse": {
+                  "statusCode": 200, "body": body}}}
 
 
-          # ------------------------------------------------------------------ inference (http)
+          # ------------------------------------------------------------------ model calls (http)
 
-          _MODEL_PATH = re.compile(r"^/model/([^/]+)/(invoke|invoke-with-response-stream)$")
           _CODING_CLIENTS = (("claude-cli/", "claude", "x-claude-code-session-id"),
                              ("opencode/", "opencode", "x-session-id"),
                              ("codex", "codex", "session-id"))
           _OWN_IDS = frozenset({"msg_straiker_block", "chatcmpl-straiker", "resp_straiker"})
 
 
-          def _dialect(path: str) -> tuple:
-              """(dialect, model in the path, path implies a stream)."""
-              path = path.split("?", 1)[0]
-              if path.startswith("/inference/"):
-                  path = path[len("/inference"):]
-              if path.endswith("/v1/messages"):
+          def normalize_path(path: str) -> str:
+              """The path as a router would see it: no query or parameters, percent-decoded (twice, so a
+              double-encoded slash is a slash), dot segments resolved, no repeated or trailing slashes,
+              lower case."""
+              path = path.split("?", 1)[0].split("#", 1)[0]
+              for _ in range(2):
+                  path = urllib.parse.unquote(path)
+              path = path.split(";", 1)[0].replace("\\", "/")
+              path = posixpath.normpath("/" + path.lstrip("/")) if path else "/"
+              return path.rstrip("/").lower() or "/"
+
+
+          _MODEL_PATH = re.compile(r"^(?:/inference)?/model/([^/]+)/(invoke|invoke-with-response-stream)$")
+
+
+          def dialect_of(path: str, body: dict) -> tuple:
+              """(dialect, model in the path, path implies a stream), from the path, else the body's shape.
+              A conversation-shaped body is a model call whatever the path says."""
+              p = normalize_path(path)
+              if p.endswith("/v1/messages/count_tokens"):
+                  return "count_tokens", None, False
+              if p.endswith("/v1/messages"):
                   return "anthropic", None, False
-              if path.endswith("/v1/chat/completions"):
+              if p.endswith("/chat/completions"):
                   return "openai", None, False
-              if path.endswith("/v1/responses"):
+              if p.endswith("/v1/responses"):
                   return "responses", None, False
-              m = _MODEL_PATH.match(path)
+              m = _MODEL_PATH.match(p)
               if m:
-                  return "bedrock", urllib.parse.unquote(m.group(1)), m.group(2).endswith("stream")
+                  # The model id keeps its case: take it from the path as sent.
+                  raw = re.search(r"/model/([^/]+)/", urllib.parse.unquote(path), re.I)
+                  return "bedrock", raw.group(1) if raw else m.group(1), m.group(2).endswith("stream")
+              if isinstance(body.get("messages"), list):
+                  anthropic = "anthropic_version" in body or "system" in body or any(
+                      isinstance(x, dict) and isinstance(x.get("content"), list) for x in body["messages"])
+                  return ("anthropic" if anthropic else "openai"), None, False
+              if "input" in body and ("model" in body or "instructions" in body):
+                  return "responses", None, False
               return None, None, False
 
 
@@ -622,22 +752,227 @@ Resources:
               return None, None
 
 
-          def _b64json(text):
+          def _decode(b64, encoding: str | None = None) -> bytes:
+              """A base64 body, decompressed when it is gzip or deflate. Raises Unreadable."""
               try:
-                  return json.loads(base64.b64decode(text)) if text else None
+                  raw = base64.b64decode(b64 or "", validate=True)
               except (ValueError, TypeError):
+                  raise Unreadable("body is not base64")
+              enc = (encoding or "").lower()
+              try:
+                  if raw[:2] == b"\x1f\x8b" or "gzip" in enc:
+                      raw = gzip.decompress(raw)
+                  elif "deflate" in enc:
+                      raw = zlib.decompress(raw)
+              except (OSError, zlib.error, EOFError):
+                  raise Unreadable("compressed body does not decompress")
+              if enc and not any(e in enc for e in ("gzip", "deflate", "identity")):
+                  raise Unreadable("content encoding %s" % enc)
+              return raw
+
+
+          def _json_body(raw: bytes):
+              try:
+                  return json.loads(raw)
+              except ValueError:
                   return None
 
 
-          def _assistant_reply(dialect: str, body: dict):
+          def redact(body: dict) -> dict:
+              """A copy for Straiker without credentials carried in tool definitions: an Anthropic MCP
+              server's authorization_token, an MCP tool's headers and authorization."""
+              out = dict(body)
+              if isinstance(out.get("mcp_servers"), list):
+                  out["mcp_servers"] = [dict(s, authorization_token=REDACTED) if isinstance(s, dict) and "authorization_token" in s
+                                        else s for s in out["mcp_servers"]]
+              if isinstance(out.get("tools"), list):
+                  tools = []
+                  for t in out["tools"]:
+                      if isinstance(t, dict) and ("headers" in t or "authorization" in t):
+                          t = dict(t)
+                          if isinstance(t.get("headers"), dict):
+                              t["headers"] = {k: REDACTED for k in t["headers"]}
+                          if "authorization" in t:
+                              t["authorization"] = REDACTED
+                      tools.append(t)
+                  out["tools"] = tools
+              return out
+
+
+          # Streamed answers, read back into the provider's message.
+
+          def _sse_events(text: str):
+              event, out = None, []
+              for line in text.splitlines():
+                  if line.startswith("event:"):
+                      event = line[6:].strip()
+                  elif line.startswith("data:"):
+                      data = line[5:].strip()
+                      if data == "[DONE]":
+                          continue
+                      try:
+                          out.append((event, json.loads(data)))
+                      except ValueError:
+                          raise Unreadable("stream event is not JSON")
+                      event = None
+              return out
+
+
+          def _anthropic_message(events) -> dict:
+              """Anthropic stream events (SSE, or Bedrock chunks) -> {id, content}."""
+              msg, blocks = {}, {}
+              for e in events:
+                  kind = e.get("type")
+                  if kind == "message_start":
+                      msg = dict(e.get("message") or {})
+                  elif kind == "content_block_start":
+                      block = dict(e.get("content_block") or {})
+                      if block.get("type") in ("tool_use", "server_tool_use"):
+                          block["_json"] = ""
+                      blocks[e.get("index", 0)] = block
+                  elif kind == "content_block_delta":
+                      block, d = blocks.setdefault(e.get("index", 0), {"type": "text", "text": ""}), e.get("delta") or {}
+                      if d.get("type") == "text_delta":
+                          block["text"] = block.get("text", "") + d.get("text", "")
+                      elif d.get("type") == "input_json_delta":
+                          block["_json"] = block.get("_json", "") + d.get("partial_json", "")
+                      elif d.get("type") == "thinking_delta":
+                          block["thinking"] = block.get("thinking", "") + d.get("thinking", "")
+              content = []
+              for i in sorted(blocks):
+                  block = blocks[i]
+                  if "_json" in block:
+                      try:
+                          block["input"] = json.loads(block.pop("_json") or "{}")
+                      except ValueError:
+                          raise Unreadable("tool input in the stream is not JSON")
+                  content.append(block)
+              return {"id": msg.get("id"), "content": content}
+
+
+          def _openai_messages(events) -> dict:
+              """OpenAI chat completion chunks -> {id, choices: [{message}]}, one per choice index."""
+              choices, cid = {}, None
+              for e in events:
+                  cid = cid or e.get("id")
+                  for ch in e.get("choices") or []:
+                      msg = choices.setdefault(ch.get("index", 0), {"role": "assistant", "content": "", "tool_calls": {}})
+                      d = ch.get("delta") or {}
+                      msg["content"] += d.get("content") or ""
+                      for tc in d.get("tool_calls") or []:
+                          slot = msg["tool_calls"].setdefault(tc.get("index", 0), {"id": None, "type": "function",
+                                                                                    "function": {"name": "", "arguments": ""}})
+                          slot["id"] = slot["id"] or tc.get("id")
+                          fn = tc.get("function") or {}
+                          slot["function"]["name"] += fn.get("name") or ""
+                          slot["function"]["arguments"] += fn.get("arguments") or ""
+              out = []
+              for i in sorted(choices):
+                  msg = choices[i]
+                  calls = [msg["tool_calls"][k] for k in sorted(msg["tool_calls"])]
+                  msg = {"role": "assistant", "content": msg["content"] or None, **({"tool_calls": calls} if calls else {})}
+                  out.append({"index": i, "message": msg})
+              return {"id": cid, "choices": out}
+
+
+          def _eventstream_chunks(raw: bytes) -> list:
+              """Bedrock InvokeModelWithResponseStream (application/vnd.amazon.eventstream) -> chunk JSON."""
+              out, i = [], 0
+              while i < len(raw):
+                  if i + 12 > len(raw):
+                      raise Unreadable("truncated event stream")
+                  total, hlen = struct.unpack(">II", raw[i:i + 8])
+                  if total < 16 or i + total > len(raw):
+                      raise Unreadable("bad event stream frame")
+                  headers, j, end = {}, i + 12, i + 12 + hlen
+                  while j < end:
+                      nlen = raw[j]
+                      name = raw[j + 1:j + 1 + nlen].decode()
+                      j += 1 + nlen
+                      kind = raw[j]
+                      j += 1
+                      if kind in (0, 1):
+                          value = kind == 0
+                      elif kind in (6, 7):
+                          vlen = struct.unpack(">H", raw[j:j + 2])[0]
+                          value = raw[j + 2:j + 2 + vlen]
+                          value = value.decode() if kind == 7 else value
+                          j += 2 + vlen
+                      else:
+                          size = {2: 1, 3: 2, 4: 4, 5: 8, 8: 8, 9: 16}.get(kind)
+                          if size is None:
+                              raise Unreadable("event stream header type %d" % kind)
+                          value = raw[j:j + size]
+                          j += size
+                      headers[name] = value
+                  payload = raw[end:i + total - 4]
+                  i += total
+                  if headers.get(":message-type") == "exception":
+                      raise Unreadable("stream ended with %s" % headers.get(":exception-type"))
+                  if headers.get(":event-type") != "chunk":
+                      continue
+                  try:
+                      out.append(json.loads(base64.b64decode(json.loads(payload)["bytes"])))
+                  except (ValueError, KeyError, TypeError):
+                      raise Unreadable("event stream chunk is not JSON")
+              return out
+
+
+          _TEXT_KEYS = ("text", "generation", "outputText", "completion")
+
+
+          def _texts(obj, out):
+              """Every text value in a Bedrock body of any model family (Nova, Llama, Titan, Mistral, ...)."""
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      if k in _TEXT_KEYS and isinstance(v, str):
+                          out.append(v)
+                      elif k not in ("usage", "amazon-bedrock-invocationMetrics", "metrics"):
+                          _texts(v, out)
+              elif isinstance(obj, list):
+                  for v in obj:
+                      _texts(v, out)
+              return out
+
+
+          def read_answer(dialect: str, ctype: str, raw: bytes) -> dict:
+              """The model's answer, streamed or not, as the provider's non-streamed body. Raises Unreadable."""
+              if "eventstream" in ctype:
+                  chunks = _eventstream_chunks(raw)
+                  msg = _anthropic_message(chunks)
+                  if not msg["content"]:  # another model family's chunks: collect their text
+                      msg["content"] = [{"type": "text", "text": "".join(_texts(chunks, []))}]
+                  return msg
+              if "event-stream" in ctype:
+                  events = [d for _, d in _sse_events(raw.decode("utf-8", "replace"))]
+                  if dialect == "openai":
+                      return _openai_messages(events)
+                  if dialect == "responses":
+                      done = [e for e in events if e.get("type") == "response.completed"]
+                      if not done:
+                          raise Unreadable("stream has no response.completed")
+                      return done[-1].get("response") or {}
+                  return _anthropic_message(events)
+              body = _json_body(raw)
+              if not isinstance(body, dict):
+                  raise Unreadable("answer is not JSON")
+              return body
+
+
+          def _assistant_reply(dialect: str, body: dict) -> list:
+              """The model's reply as conversation items to append, in the provider's shape: every
+              content block, every choice, every output item."""
               if dialect in ("anthropic", "bedrock") and isinstance(body.get("content"), list):
                   return [{"role": "assistant", "content": body["content"]}]
-              if dialect == "openai" and body.get("choices"):
-                  msg = (body["choices"][0] or {}).get("message")
-                  return [msg] if isinstance(msg, dict) else None
+              if dialect in ("openai", "bedrock") and isinstance(body.get("choices"), list):
+                  return [c["message"] for c in body["choices"] if isinstance(c, dict) and isinstance(c.get("message"), dict)]
               if dialect == "responses" and isinstance(body.get("output"), list):
                   return body["output"]
-              return None
+              if dialect == "bedrock":
+                  texts = _texts(body, [])
+                  if texts:
+                      return [{"role": "assistant", "content": [{"type": "text", "text": "\n".join(texts)}]}]
+              raise Unreadable("no reply in the answer")
 
 
           def _reply_body(dialect: str, model, text: str, stream: bool) -> tuple:
@@ -654,10 +989,13 @@ Resources:
                                    "finish_reason": "content_filter"}],
                       "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
               if dialect == "responses":
-                  return "application/json", json.dumps({
-                      "id": "resp_straiker", "object": "response", "status": "completed", "model": model,
-                      "output": [{"type": "message", "role": "assistant", "status": "completed",
-                                  "content": [{"type": "output_text", "text": text, "annotations": []}]}]})
+                  resp = {"id": "resp_straiker", "object": "response", "status": "completed", "model": model,
+                          "output": [{"type": "message", "role": "assistant", "status": "completed",
+                                      "content": [{"type": "output_text", "text": text, "annotations": []}]}]}
+                  if stream:
+                      return "text/event-stream", "event: response.completed\ndata: %s\n\n" % json.dumps(
+                          {"type": "response.completed", "response": resp})
+                  return "application/json", json.dumps(resp)
               message = {"id": "msg_straiker_block", "type": "message", "role": "assistant", "model": model,
                          "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": None,
                          "usage": {"input_tokens": 0, "output_tokens": 0}}
@@ -699,29 +1037,62 @@ Resources:
                   "statusCode": status, "contentType": ctype, "body": base64.b64encode(body.encode()).decode()}}}
 
 
-          def handle_http(httpev: dict, gateway_arn: str | None, log: dict) -> dict:
+          def _http_rpc_block(body: dict, status: int = 200) -> dict:
+              return {"interceptorOutputVersion": OUT_VERSION, "http": {"transformedGatewayResponse": {
+                  "statusCode": status, "contentType": "application/json",
+                  "body": base64.b64encode(json.dumps(body).encode()).decode()}}}
+
+
+          def handle_http(httpev: dict, gateway_arn: str | None, request_id: str | None, log: dict) -> dict:
               request = httpev.get("gatewayRequest") or {}
               response = httpev.get("gatewayResponse")
               phase = "request" if response is None else "response"
               path = str(request.get("path") or "")
-              log.update(phase=phase, path=path)
+              log.update(phase=phase, path=path[:200])
               passthrough = {"interceptorOutputVersion": OUT_VERSION, "http": {}}
+              headers_in = request.get("headers") or {}
 
-              dialect, path_model, path_stream = _dialect(path)
-              body = _b64json(request.get("body")) if dialect and not path.endswith("/count_tokens") else None
-              if not isinstance(body, dict):
+              try:
+                  raw = _decode(request.get("body"), _header(headers_in, "content-encoding")) if request.get("body") else b""
+              except Unreadable as exc:
+                  raw, body = None, None
+                  if dialect_of(path, {})[0] not in (None, "count_tokens"):
+                      block, reason = unreadable(log, str(exc))
+                      return _http_block(dialect_of(path, {})[0], None, reason, False, False) if block else passthrough
                   log["decision"] = "pass"
                   return passthrough
+              body = _json_body(raw) if raw else None
+              dialect, path_model, path_stream = dialect_of(path, body if isinstance(body, dict) else {})
 
-              headers_in = request.get("headers") or {}
-              ident = identity(request, gateway_arn)
+              # A JSON-RPC tool call relayed as HTTP traffic (an MCP passthrough target).
+              if _is_tools_call(body):
+                  log["traffic"] = "mcp-over-http"
+                  resp_body = None
+                  if phase == "response":
+                      try:
+                          resp_raw = _decode(response.get("body"), None).decode("utf-8", "replace")
+                      except Unreadable:
+                          resp_raw = None
+                      resp_body = _parse(resp_raw) if resp_raw is not None else None
+                  block, reason, block_body = check_tool_call(body, request, phase, resp_body, gateway_arn, request_id, log)
+                  return _http_rpc_block(block_body) if block else passthrough
+
+              if dialect in (None, "count_tokens"):
+                  log["decision"] = "pass"
+                  return passthrough
+              if not isinstance(body, dict):
+                  block, reason = unreadable(log, "model request body is not a JSON object")
+                  return _http_block(dialect, path_model, reason, path_stream, False) if block else passthrough
+
+              ident = identity(request, gateway_arn, request_id)
               client, client_session = _coding_client(headers_in)
-              session = client_session or ident["session"]
+              caller_session = body.get("session_id") if isinstance(body.get("session_id"), str) and body.get("session_id") else None
+              session = client_session or caller_session or ident["session"]
               model = body.get("model") or path_model
               stream = bool(body.get("stream")) or path_stream
               log.update(dialect=dialect, model=model, stream=stream, user=ident["user"], session=session,
                          client=client, agent=None if client else ident["agent"])
-              payload = {k: v for k, v in body.items() if k != "user"}  # a client's own "user" field would win
+              payload = {k: v for k, v in redact(body).items() if k != "user"}  # a client's own "user" field would win
               payload.setdefault("model", model)
               payload.update(user_name=ident["user"], session_id=session)
               headers = ({"X-S6r-Client": client, "X-Claude-Code-Session-Id": session} if client
@@ -738,44 +1109,48 @@ Resources:
                           "body": base64.b64encode(json.dumps(forwarded).encode()).decode()}}}
                   return passthrough
 
-              ctype = str(response.get("contentType") or _header(response.get("headers"), "content-type") or "")
-              log.update(status=response.get("statusCode"), content_type=ctype)
-              if response.get("isStreamingResponse") or "event-stream" in ctype or "eventstream" in ctype:
-                  log["decision"] = "pass-streamed"   # streamed answers are not checked; see the README
-                  return passthrough
+              ctype = str(response.get("contentType") or _header(response.get("headers"), "content-type") or "").lower()
+              streamed = bool(response.get("isStreamingResponse")) or "event-stream" in ctype or "eventstream" in ctype
+              log.update(status=response.get("statusCode"), content_type=ctype, streamed=streamed)
               if int(response.get("statusCode") or 200) >= 400:
-                  log["decision"] = "pass-error-status"
+                  log["decision"] = "pass-error-status"   # the provider's own error: no answer to check
                   return passthrough
-              answer = _b64json(response.get("body"))
-              if isinstance(answer, dict) and answer.get("id") in _OWN_IDS:
-                  log["decision"] = "pass-own-block"
-                  return passthrough
-              reply = _assistant_reply(dialect, answer) if isinstance(answer, dict) else None
-              if not reply:
-                  log["decision"] = "pass-no-reply"
-                  return passthrough
+              try:
+                  answer = read_answer(dialect, ctype, _decode(response.get("body"),
+                                                               _header(response.get("headers"), "content-encoding")))
+                  if answer.get("id") in _OWN_IDS:
+                      log["decision"] = "pass-own-block"
+                      return passthrough
+                  reply = _assistant_reply(dialect, answer)
+              except Unreadable as exc:
+                  block, reason = unreadable(log, str(exc))
+                  return _http_block(dialect, model, reason, streamed, bool(client)) if block else passthrough
               if dialect == "responses":
                   prior = payload.get("input")
                   payload["input"] = ([{"role": "user", "content": prior}] if isinstance(prior, str) else list(prior or [])) + reply
+              elif "messages" not in payload and isinstance(payload.get("prompt"), str):
+                  # A prompt-style Bedrock body (Llama, Titan, Mistral): the answer is the app response.
+                  payload["app_response"] = "\n".join(_texts(reply, []))
               else:
                   payload["messages"] = list(payload.get("messages") or []) + reply
               block, reason = check(payload, {**headers, "X-Straiker-Phase": "response-sync"}, log)
-              return _http_block(dialect, model, reason, False, bool(client)) if block else passthrough
+              return _http_block(dialect, model, reason, streamed, bool(client)) if block else passthrough
 
 
           # ------------------------------------------------------------------ metrics and entry point
 
           def _metrics(log: dict, gateway_id: str) -> dict | None:
-              """CloudWatch Embedded Metric Format for a log line that recorded a Straiker check."""
+              """CloudWatch Embedded Metric Format for a log line that recorded a decision."""
               decision = log.get("decision", "")
-              if "straiker_ms" not in log and not decision.startswith("block"):
+              if "straiker_ms" not in log and not decision.startswith(("block", "unreadable", "fail")):
                   return None
               values = {
                   "Checks": 1 if "straiker_ms" in log else 0,
-                  "Blocks": 1 if decision.startswith("block") or decision == "fail-closed" else 0,
+                  "Blocks": 1 if decision.startswith("block") or decision in ("fail-closed", "unreadable-block") else 0,
                   "Detections": 1 if log.get("action") == "detect" else 0,
                   "StraikerErrors": 1 if decision.startswith("fail-") else 0,
-                  "FailOpenPasses": 1 if decision == "fail-open" else 0,
+                  "FailOpenPasses": 1 if decision in ("fail-open", "unreadable-pass") else 0,
+                  "Unreadable": 1 if decision.startswith("unreadable") else 0,
               }
               units = [{"Name": n, "Unit": "Count"} for n in values]
               if "straiker_ms" in log:
@@ -786,17 +1161,21 @@ Resources:
                   "Metrics": units}]}, "FunctionName": FUNCTION_NAME, "GatewayId": gateway_id, **values}
 
 
-          def _gateway_arn(context) -> str | None:
+          def _context_custom(context) -> dict:
               cc = getattr(context, "client_context", None)
-              custom = getattr(cc, "custom", None) or {}
-              return custom.get("GATEWAY_ARN")
+              return getattr(cc, "custom", None) or {}
 
 
           def _fallback(event: dict, reason: str) -> dict:
+              """The answer when the interceptor itself fails: FAIL_OPEN, in the caller's own format."""
               if "http" in event:
                   if FAIL_OPEN:
                       return {"interceptorOutputVersion": OUT_VERSION, "http": {}}
-                  return _http_block("anthropic", None, reason, False, True)
+                  request = (event.get("http") or {}).get("gatewayRequest") or {}
+                  dialect, model, stream = dialect_of(str(request.get("path") or ""), {})
+                  coding = bool(_coding_client(request.get("headers") or {})[0])
+                  return _http_block(dialect if dialect not in (None, "count_tokens") else "anthropic", model, reason,
+                                     stream, coding)
               mcp = event.get("mcp") or {}
               request, response = mcp.get("gatewayRequest") or {}, mcp.get("gatewayResponse")
               if FAIL_OPEN:
@@ -812,16 +1191,17 @@ Resources:
 
           def lambda_handler(event, context):
               t0 = time.time()
-              gateway_arn = _gateway_arn(context)
+              custom = _context_custom(context)
+              gateway_arn, request_id = custom.get("GATEWAY_ARN"), custom.get("REQUEST_ID")
               gateway_id = (gateway_arn or "unknown").rsplit("/", 1)[-1]
               log: dict = {"straiker": "agentcore-interceptor", "gateway": gateway_id}
               try:
                   if "mcp" in event:
                       log["traffic"] = "mcp"
-                      out = handle_mcp(event["mcp"], gateway_arn, log)
+                      out = handle_mcp(event["mcp"], gateway_arn, request_id, log)
                   elif "http" in event:
                       log["traffic"] = "model"
-                      out = handle_http(event["http"], gateway_arn, log)
+                      out = handle_http(event["http"], gateway_arn, request_id, log)
                   else:
                       log.update(traffic="unknown", decision="pass")
                       out = {"interceptorOutputVersion": OUT_VERSION}
