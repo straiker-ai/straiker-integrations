@@ -109,15 +109,16 @@ for the Straiker **Amazon Bedrock AgentCore Gateway** integration. It needs no S
 account: it runs a Lambda function in your account that AgentCore Gateway calls as its REQUEST and
 RESPONSE interceptor, and that sends each MCP tool call and model call to the Straiker Detect API with
 the Straiker API key you paste into the stack. The key is a `NoEcho` parameter, stored in a new Secrets
-Manager secret (or pass `ExistingSecretArn`). What it creates:
+Manager secret (or pass `ExistingSecretArn`). The template is over 51,200 bytes, so deploy it from S3
+(the console's quick-create link, or `aws cloudformation deploy --s3-bucket`). What it creates:
 
 | Resource | What it can do |
 | --- | --- |
-| Interceptor Lambda function and its role | Write its own log group; read the Straiker key secret (and decrypt it through Secrets Manager when you pass an existing secret). It sends each tool call and model call to Straiker, with credentials in tool definitions redacted, never request headers |
+| Interceptor Lambda function and its role | Write its own log group; read the Straiker key secret (and decrypt it through Secrets Manager when you pass an existing secret). It sends each tool call and model call to Straiker, with credentials in tool and server definitions (secret fields, headers, URL credentials) redacted, never request headers |
 | Lambda permission | `bedrock-agentcore.amazonaws.com` may invoke the function, from gateways in this account and Region |
-| Managed policy `...InterceptorInvokePolicy...` | `lambda:InvokeFunction` on the interceptor only; attached to the service role of each gateway in `GatewayIdentifiers` |
-| Attach function and its role (custom resource) | `bedrock-agentcore:GetGateway` and `UpdateGateway` on gateways in this account and Region; `iam:PassRole` of a gateway's own role back to AgentCore; attach or detach **only** the managed policy above (an `iam:PolicyARN` condition) |
-| Log groups, alarm | 30-day logs; a CloudWatch alarm when Straiker cannot answer |
+| Managed policy `...InterceptorInvokePolicy...` | `lambda:InvokeFunction` on the interceptor only; attached to the service role of each gateway in `GatewayIdentifiers` (gateway ids, comma-separated) |
+| Attach function and its role (custom resources) | `bedrock-agentcore:GetGateway` on gateways in this account and Region; `UpdateGateway` and `iam:PassRole` (back to AgentCore only) on exactly the gateways you name and their service roles, which a first custom resource looks up; attach or detach **only** the managed policy above (an `iam:PolicyARN` condition) and list where it is attached; read its own stack's status |
+| Log groups, alarms | 30-day logs; CloudWatch alarms when Straiker cannot answer and when the interceptor fails |
 
 Creating the stack adds the interceptor to each gateway you name and leaves any other interceptor
 configuration as it is (a gateway already using its REQUEST or RESPONSE point is refused, unchanged);
