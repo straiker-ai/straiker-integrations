@@ -1,0 +1,1229 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Straiker runtime guardrails for Amazon Bedrock AgentCore Gateway. Creates a Lambda function
+  that checks every MCP tool call and model call with Straiker, and attaches it to the gateways
+  you name as their REQUEST and RESPONSE interceptor. Other interceptors on those gateways are
+  left as they are. Deleting the stack detaches it.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: AgentCore gateways
+        Parameters:
+          - GatewayIdentifiers
+          - ApplicationName
+      - Label:
+          default: Straiker
+        Parameters:
+          - StraikerApiKey
+          - ExistingSecretArn
+          - StraikerDetectUrl
+      - Label:
+          default: When Straiker cannot answer
+        Parameters:
+          - FailOpen
+          - TimeoutMs
+      - Label:
+          default: Optional
+        Parameters:
+          - AlarmTopicArn
+          - SubnetIds
+          - SecurityGroupIds
+    ParameterLabels:
+      GatewayIdentifiers:
+        default: Gateway IDs or ARNs
+      StraikerApiKey:
+        default: Straiker API key
+      ExistingSecretArn:
+        default: Existing secret ARN (instead of the key)
+
+Parameters:
+  GatewayIdentifiers:
+    Type: CommaDelimitedList
+    Description: >
+      Comma-separated AgentCore gateway IDs or ARNs, in this account and Region, to protect. At
+      least one.
+
+  StraikerApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >
+      Straiker API key (sk_agt_...) from the Straiker console. Stored in a new AWS Secrets
+      Manager secret. Leave empty to use ExistingSecretArn instead.
+
+  ExistingSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-zA-Z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$"
+    Description: >
+      Optional. ARN of an existing Secrets Manager secret whose value is the Straiker API key,
+      instead of StraikerApiKey.
+
+  FailOpen:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >
+      What happens when Straiker cannot be reached or does not answer within TimeoutMs. false
+      stops the call (fail closed). true lets it through unchecked (fail open).
+
+  TimeoutMs:
+    Type: Number
+    Default: 8000
+    MinValue: 1000
+    MaxValue: 12000
+    Description: How long to wait for Straiker on each check, in milliseconds.
+
+  StraikerDetectUrl:
+    Type: String
+    Default: https://api.prod.straiker.ai/api/v3/detect
+    AllowedPattern: "^https://.+$"
+    Description: Straiker Detect API endpoint.
+
+  ApplicationName:
+    Type: String
+    Default: ""
+    MaxLength: 128
+    Description: >
+      Optional. The application name Straiker files this traffic under. Leave empty to use each
+      gateway's own name.
+
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional. SNS topic ARN the Straiker-unavailable alarm notifies.
+
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      Optional. Subnets to run the interceptor in. Leave empty to run it outside a VPC (the
+      default). In a VPC it needs outbound HTTPS to the Straiker endpoint, through a NAT gateway
+      or a proxy.
+
+  SecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. Security groups for the interceptor, with SubnetIds.
+
+Rules:
+  KeyOrSecret:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Not [!Equals [!Ref StraikerApiKey, ""]]
+            - !Equals [!Ref ExistingSecretArn, ""]
+          - !And
+            - !Equals [!Ref StraikerApiKey, ""]
+            - !Not [!Equals [!Ref ExistingSecretArn, ""]]
+        AssertDescription: Provide either StraikerApiKey or ExistingSecretArn, not both.
+  GatewaysNamed:
+    Assertions:
+      - Assert: !Not [!Contains [!Ref GatewayIdentifiers, ""]]
+        AssertDescription: Name at least one AgentCore gateway in GatewayIdentifiers, with no empty entries.
+  VpcComplete:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Contains [!Ref SubnetIds, ""]
+            - !Contains [!Ref SecurityGroupIds, ""]
+          - !And
+            - !Not [!Contains [!Ref SubnetIds, ""]]
+            - !Not [!Contains [!Ref SecurityGroupIds, ""]]
+        AssertDescription: Provide SubnetIds and SecurityGroupIds together, or neither.
+
+Conditions:
+  CreateSecret: !Equals [!Ref ExistingSecretArn, ""]
+  UseExistingSecret: !Not [!Equals [!Ref ExistingSecretArn, ""]]
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+  InVpc: !Not [!Equals [!Join ["", !Ref SubnetIds], ""]]
+
+Resources:
+  StraikerApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: CreateSecret
+    Properties:
+      Description: Straiker API key for the AgentCore Gateway interceptor.
+      SecretString: !Ref StraikerApiKey
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+  StraikerInterceptorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/straiker/agentcore-gateway/${AWS::StackName}/interceptor"
+      RetentionInDays: 30
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+  StraikerInterceptorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Runs the Straiker AgentCore Gateway interceptor. Writes its logs and reads the Straiker key.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !If
+        - InVpc
+        - [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"]
+        - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: StraikerInterceptor
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${StraikerInterceptorLogGroup.Arn}:*"
+              - Sid: StraikerKey
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+              - !If
+                - UseExistingSecret
+                - Sid: StraikerKeyDecrypt
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: "*"
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - !Ref AWS::NoValue
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+  StraikerInterceptorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Straiker runtime guardrails for AgentCore Gateway (REQUEST and RESPONSE interceptor).
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.lambda_handler
+      MemorySize: 512
+      Timeout: 15
+      Role: !GetAtt StraikerInterceptorRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref StraikerInterceptorLogGroup
+        LogFormat: Text
+      VpcConfig: !If
+        - InVpc
+        - SubnetIds: !Ref SubnetIds
+          SecurityGroupIds: !Ref SecurityGroupIds
+        - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          STRAIKER_API_KEY_SECRET_ARN: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+          STRAIKER_DETECT_URL: !Ref StraikerDetectUrl
+          STRAIKER_TIMEOUT_MS: !Ref TimeoutMs
+          FAIL_OPEN: !Ref FailOpen
+          APPLICATION_NAME: !Ref ApplicationName
+          STRIP_METADATA: "true"
+          METRIC_NAMESPACE: Straiker/AgentCoreGateway
+      Code:
+        ZipFile: |
+          """Straiker runtime guardrails for Amazon Bedrock AgentCore Gateway.
+
+          One Lambda function, attached to a gateway as both its REQUEST and its RESPONSE interceptor
+          (interceptor contract version 1.0). It checks the two kinds of traffic a gateway carries:
+
+          * MCP tool calls (``event["mcp"]``). A ``tools/call`` is sent to Straiker as a conversation:
+            the call is an assistant ``tool_use`` named ``mcp__<target>__<tool>``, and its result a
+            ``tool_result``. Other MCP methods (initialize, tools/list, ping, notifications) pass through
+            without a Straiker call.
+          * Model calls to the gateway's inference endpoint (``event["http"]``, base64 bodies). The body
+            is sent to Straiker as the client sent it; the response check appends the model's reply.
+
+          A block on the request side answers the client directly, so the tool or the model is never
+          called. A block on the response side replaces the result before the client sees it.
+
+          Environment:
+
+            STRAIKER_API_KEY_SECRET_ARN  Secrets Manager secret holding the Straiker key (sk_agt_...)
+            STRAIKER_API_KEY             the key itself (tests and local runs only)
+            STRAIKER_DETECT_URL          default https://api.prod.straiker.ai/api/v3/detect
+            STRAIKER_TIMEOUT_MS          default 8000
+            FAIL_OPEN                    "true": let traffic through, unchecked, when Straiker cannot answer
+            APPLICATION_NAME             name Straiker files traffic under; default: the gateway's name
+            APPLICATION_NAME_BY_CLIENT   optional JSON {"<jwt client_id>": "<name>"}
+            MCP_BLOCK_STYLE              "error" (default): JSON-RPC error -32002, as AgentCore Policy
+                                         denies a tool call; "result": an isError tool result
+            MODEL_BLOCK_STYLE            "reply" (default): HTTP 200 with the block as the assistant's
+                                         reply; "error": HTTP 403 in the provider's error format.
+                                         Coding agents always get "reply"
+            RESULT_SCAN                  "pair" (default) or "single", see the README
+            STRIP_METADATA               "true": drop `metadata` from Anthropic Messages bodies after
+                                         the check (Bedrock rejects Claude Code's metadata.user_id)
+            MAX_RESULT_CHARS             tool-result text sent to Straiker, default 100000
+            METRIC_NAMESPACE             CloudWatch namespace for the metrics, default Straiker/AgentCoreGateway
+          """
+          from __future__ import annotations
+
+          import base64
+          import hashlib
+          import http.client
+          import json
+          import os
+          import re
+          import time
+          import urllib.parse
+
+          OUT_VERSION = "1.0"
+          DETECT_URL = os.environ.get("STRAIKER_DETECT_URL", "https://api.prod.straiker.ai/api/v3/detect")
+          TIMEOUT_S = int(os.environ.get("STRAIKER_TIMEOUT_MS", "8000")) / 1000.0
+          MAX_RESULT_CHARS = int(os.environ.get("MAX_RESULT_CHARS", "100000"))
+          NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Straiker/AgentCoreGateway")
+          FUNCTION_NAME = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "local")
+          DEFAULT_BLOCK_TEXT = "This request was blocked by your organization's security policy."
+          UNAVAILABLE_TEXT = "The Straiker security check could not be completed, so this call was stopped."
+          KEY_TTL_S = 300
+
+
+          def _flag(name: str, default: str = "false") -> bool:
+              return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+          def _choice(name: str, default: str, allowed: tuple) -> str:
+              value = os.environ.get(name, default).strip().lower()
+              return value if value in allowed else default
+
+
+          FAIL_OPEN = _flag("FAIL_OPEN")
+          STRIP_METADATA = _flag("STRIP_METADATA")
+          APPLICATION_NAME = os.environ.get("APPLICATION_NAME", "").strip()
+          MCP_BLOCK_STYLE = _choice("MCP_BLOCK_STYLE", "error", ("error", "result"))
+          MODEL_BLOCK_STYLE = _choice("MODEL_BLOCK_STYLE", "reply", ("reply", "error"))
+          RESULT_SCAN = _choice("RESULT_SCAN", "pair", ("pair", "single"))
+          try:
+              NAME_BY_CLIENT = json.loads(os.environ.get("APPLICATION_NAME_BY_CLIENT") or "{}")
+          except ValueError:
+              NAME_BY_CLIENT = {}
+
+          _key: dict = {}
+          _conn: http.client.HTTPConnection | None = None
+
+
+          # ------------------------------------------------------------------ Straiker
+
+          def _api_key() -> str:
+              if _key.get("value") and time.time() - _key["at"] < KEY_TTL_S:
+                  return _key["value"]
+              value = os.environ.get("STRAIKER_API_KEY", "")
+              secret = os.environ.get("STRAIKER_API_KEY_SECRET_ARN")
+              if not value and secret:
+                  import boto3  # in the Lambda runtime; imported here so tests need no AWS SDK
+
+                  value = boto3.client("secretsmanager").get_secret_value(SecretId=secret)["SecretString"].strip()
+              _key.update(value=value, at=time.time())
+              return value
+
+
+          def _post_detect(payload: dict, headers: dict) -> dict:
+              """POST to Straiker over one kept-alive connection. Raises on any failure."""
+              global _conn
+              url = urllib.parse.urlsplit(DETECT_URL)
+              data = json.dumps(payload, separators=(",", ":")).encode()
+              hdrs = {"Authorization": "Bearer " + _api_key(), "Content-Type": "application/json", **headers}
+              for attempt in (1, 2):
+                  reused = _conn is not None
+                  if _conn is None:
+                      cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+                      _conn = cls(url.hostname, url.port, timeout=TIMEOUT_S)
+                  try:
+                      _conn.request("POST", url.path or "/", body=data, headers=hdrs)
+                      resp = _conn.getresponse()
+                      raw = resp.read()
+                  except (http.client.HTTPException, OSError) as exc:
+                      # A kept-alive connection the server has closed fails on first use: retry that
+                      # once on a new connection. Never retry a timeout, which would double the wait.
+                      _conn.close()
+                      _conn = None
+                      if attempt == 2 or not reused or isinstance(exc, TimeoutError):
+                          raise
+                      continue
+                  if resp.status != 200:
+                      raise RuntimeError("Straiker answered HTTP %d" % resp.status)
+                  return json.loads(raw)
+              raise RuntimeError("unreachable")
+
+
+          def check(payload: dict, headers: dict, log: dict) -> tuple[bool, str]:
+              """Send one turn to Straiker. Returns (block, reason); applies FAIL_OPEN on any error."""
+              t0 = time.time()
+              try:
+                  answer = _post_detect(payload, headers)
+              except Exception as exc:  # timeout, DNS, TLS, 5xx, bad JSON: one policy for all
+                  log.update(straiker_ms=round((time.time() - t0) * 1000),
+                             error="%s: %s" % (type(exc).__name__, str(exc)[:160]))
+                  log["decision"] = "fail-open" if FAIL_OPEN else "fail-closed"
+                  return (False, "") if FAIL_OPEN else (True, UNAVAILABLE_TEXT)
+              s = answer.get("straiker") or {}
+              block = (answer.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny" or bool(
+                  s.get("blocked_by"))
+              log.update(straiker_ms=round((time.time() - t0) * 1000), decision="block" if block else "allow",
+                         action=s.get("action"), controls=s.get("controls"), blocked_by=s.get("blocked_by"),
+                         turn_id=s.get("turn_id"), events_scored=s.get("events_scored"))
+              return block, (answer.get("stopReason") or DEFAULT_BLOCK_TEXT)
+
+
+          # ------------------------------------------------------------------ identity
+
+          def _header(headers: dict | None, name: str) -> str | None:
+              low = name.lower()
+              for k, v in (headers or {}).items():
+                  if k.lower() == low and v:
+                      return str(v)
+              return None
+
+
+          def _jwt_claims(headers: dict | None) -> dict:
+              """Claims of the inbound bearer token. The gateway's inbound authorizer has verified the
+              token before any interceptor runs; this only reads it."""
+              auth = _header(headers, "authorization") or ""
+              parts = auth.split(" ", 1)[1].split(".") if auth.lower().startswith("bearer ") else []
+              if len(parts) != 3:
+                  return {}
+              try:
+                  return json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+              except (ValueError, TypeError):
+                  return {}
+
+
+          def gateway_name(gateway_arn: str | None) -> str | None:
+              """`.../gateway/<name>-<10 character suffix>` -> `<name>`."""
+              if not gateway_arn:
+                  return None
+              gid = gateway_arn.rsplit("/", 1)[-1]
+              m = re.match(r"^(.+)-[a-z0-9]{10}$", gid)
+              return m.group(1) if m else gid
+
+
+          def principal_user(arn: str) -> str:
+              """A user name from the caller's IAM principal. AgentCore Gateway passes an assumed role's
+              role ARN, not its session, so the name is the role's (every caller of a role is one user);
+              an IAM user's name; a session name if a session ARN arrives; else the ARN itself."""
+              parts = arn.split(":", 5)[-1].split("/")
+              if parts[0] == "assumed-role" and len(parts) >= 3 and parts[-1]:
+                  return parts[-1]
+              if parts[0] in ("role", "user") and len(parts) >= 2 and parts[-1]:
+                  return parts[-1]
+              return arn
+
+
+          def identity(request: dict, gateway_arn: str | None) -> dict:
+              headers = request.get("headers") or {}
+              claims = _jwt_claims(headers)
+              client_id = claims.get("client_id") or claims.get("azp") or (
+                  claims.get("aud") if isinstance(claims.get("aud"), str) else None)
+              user = next((str(claims[f]) for f in ("email", "username", "cognito:username", "preferred_username", "upn")
+                           if claims.get(f)), None)
+              if not user:
+                  principal = ((request.get("context") or {}).get("identity") or {}).get("awsPrincipalArn")
+                  if principal:
+                      user = principal_user(principal)                  # AWS_IAM inbound authorization
+                  elif claims.get("sub") and claims.get("sub") != client_id:
+                      user = str(claims["sub"])
+                  elif client_id:
+                      user = "client:%s" % client_id                    # machine token: no person behind it
+              session = (_header(headers, "mcp-session-id") or _header(headers, "x-claude-code-session-id")
+                         or _header(headers, "x-session-id") or _header(headers, "session-id"))
+              if not session:
+                  seed = "%s|%s|%s" % (claims.get("sub"), claims.get("iat"), claims.get("jti") or claims.get("origin_jti"))
+                  session = "agc-" + hashlib.sha256(seed.encode()).hexdigest()[:24]
+              name = NAME_BY_CLIENT.get(str(client_id)) if client_id else None
+              name = name or APPLICATION_NAME or gateway_name(gateway_arn) or "agentcore-gateway"
+              return {"user": user or "anonymous", "session": session, "agent": name, "gateway": gateway_name(gateway_arn)}
+
+
+          # ------------------------------------------------------------------ MCP
+
+          def _tool_names(gateway_tool: str, gateway: str | None) -> tuple[str, str, str]:
+              """AgentCore names a target's tool `<target>___<tool>`: the target is the MCP server. The
+              gateway's own tools (semantic search, `x_amz_bedrock_agentcore_search`) are the gateway's."""
+              if "___" in gateway_tool:
+                  server, _, tool = gateway_tool.partition("___")
+              else:
+                  server, tool = gateway or "agentcore-gateway", gateway_tool
+              return server, tool, "mcp__%s__%s" % (server, tool)
+
+
+          def _tool_use_id(session: str, rpc_id, name: str, args) -> str:
+              seed = json.dumps([session, rpc_id, name, args], sort_keys=True, default=str)
+              return "toolu_" + hashlib.sha256(seed.encode()).hexdigest()[:24]
+
+
+          def _result_blocks(result: dict) -> list:
+              """MCP CallToolResult content as tool_result text blocks, MAX_RESULT_CHARS in total."""
+              blocks, used = [], 0
+              content = result.get("content") or []
+              if not content and result.get("structuredContent") is not None:
+                  content = [{"type": "text", "text": json.dumps(result["structuredContent"])}]
+              for item in content:
+                  if not isinstance(item, dict):
+                      continue
+                  if item.get("type") == "text":
+                      text = str(item.get("text", ""))
+                  elif item.get("type") == "resource":
+                      res = item.get("resource") or {}
+                      text = str(res.get("text") or "[resource %s]" % res.get("uri", ""))
+                  else:
+                      text = "[%s content]" % item.get("type")
+                  text = text[:max(0, MAX_RESULT_CHARS - used)]
+                  if not text:
+                      break
+                  used += len(text)
+                  blocks.append({"type": "text", "text": text})
+              return blocks
+
+
+          def _mcp_turn(rpc: dict, ident: dict, result: dict | None = None) -> dict:
+              params = rpc.get("params") or {}
+              gateway_tool, args = str(params.get("name", "")), params.get("arguments") or {}
+              server, tool, name = _tool_names(gateway_tool, ident.get("gateway"))
+              tid = _tool_use_id(ident["session"], rpc.get("id"), gateway_tool, args)
+              if result is not None and RESULT_SCAN == "pair":
+                  # The result check sends the call again, under an id of its own, beside its result,
+                  # so the two are checked together. The call is then recorded twice.
+                  tid += "_r"
+              messages = [{"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": args}]}]
+              if result is not None:
+                  messages.append({"role": "user", "content": [{
+                      "type": "tool_result", "tool_use_id": tid, "content": _result_blocks(result),
+                      "is_error": bool(result.get("isError"))}]})
+              return {"messages": messages,
+                      "tools": [{"name": name, "description": "MCP tool %s on server %s" % (tool, server),
+                                 "input_schema": {"type": "object"}}],
+                      "session_id": ident["session"], "user_name": ident["user"]}
+
+
+          def _mcp_block(rpc: dict, reason: str, phase: str, protocol: str | None) -> dict:
+              """A block in the gateway's own terms. AgentCore Policy denies a tool call with JSON-RPC
+              error -32002 "Tool Execution Denied: ..." and a tool's output with "Output blocked by
+              policy: ..."; -20001 replaces -32002 from MCP protocol version 2026-07-28."""
+              label = "Tool Execution Denied" if phase == "request" else "Output blocked by policy"
+              message = "%s: %s" % (label, reason)
+              marker = {"straiker": {"decision": "block", "phase": phase}}
+              if MCP_BLOCK_STYLE == "result":
+                  body = {"jsonrpc": "2.0", "id": rpc.get("id"), "result": {
+                      "content": [{"type": "text", "text": message}], "isError": True, "_meta": marker}}
+              else:
+                  code = -20001 if (protocol or "") >= "2026-07-28" else -32002
+                  body = {"jsonrpc": "2.0", "id": rpc.get("id"), "error": {"code": code, "message": message, "data": marker}}
+              return {"interceptorOutputVersion": OUT_VERSION,
+                      "mcp": {"transformedGatewayResponse": {"statusCode": 200, "body": body}}}
+
+
+          def _own_block(body) -> bool:
+              if not isinstance(body, dict):
+                  return False
+              holder = (body.get("result") or {}).get("_meta") or (body.get("error") or {}).get("data") or {}
+              return isinstance(holder, dict) and (holder.get("straiker") or {}).get("decision") == "block"
+
+
+          def _parse(body):
+              if isinstance(body, str):
+                  try:
+                      return json.loads(body)
+                  except ValueError:
+                      return body
+              return body
+
+
+          def handle_mcp(mcp: dict, gateway_arn: str | None, log: dict) -> dict:
+              request = mcp.get("gatewayRequest") or {}
+              response = mcp.get("gatewayResponse")
+              phase = "request" if response is None else "response"
+              rpc = _parse(request.get("body"))
+              log.update(phase=phase, method=rpc.get("method") if isinstance(rpc, dict) else type(rpc).__name__)
+              protocol = _header(request.get("headers"), "mcp-protocol-version")
+
+              def passthrough():
+                  if response is None:
+                      return {"interceptorOutputVersion": OUT_VERSION,
+                              "mcp": {"transformedGatewayRequest": {"body": request.get("body")}}}
+                  return {"interceptorOutputVersion": OUT_VERSION, "mcp": {"transformedGatewayResponse": {
+                      "statusCode": response.get("statusCode", 200), "body": response.get("body")}}}
+
+              if isinstance(rpc, list):
+                  # A JSON-RPC batch could carry a tools/call past a per-message check.
+                  if phase == "request" and any(isinstance(m, dict) and m.get("method") == "tools/call" for m in rpc):
+                      log["decision"] = "block-batch"
+                      return _mcp_block({"id": None}, "Batched tool calls are not allowed through this gateway.",
+                                        phase, protocol)
+                  log["decision"] = "pass"
+                  return passthrough()
+              if not isinstance(rpc, dict) or rpc.get("method") != "tools/call":
+                  log["decision"] = "pass"
+                  return passthrough()
+
+              ident = identity(request, gateway_arn)
+              log.update(user=ident["user"], session=ident["session"], agent=ident["agent"],
+                         tool=str((rpc.get("params") or {}).get("name")))
+              headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": ident["session"]}
+              if phase == "request":
+                  block, reason = check(_mcp_turn(rpc, ident), headers, log)
+                  return _mcp_block(rpc, reason, phase, protocol) if block else passthrough()
+
+              body = _parse(response.get("body"))
+              if _own_block(body):
+                  log["decision"] = "pass-own-block"
+                  return passthrough()
+              result = body.get("result") if isinstance(body, dict) else None
+              if not isinstance(result, dict):
+                  log["decision"] = "pass-no-result"
+                  return passthrough()
+              block, reason = check(_mcp_turn(rpc, ident, result), {**headers, "X-Straiker-Phase": "response-sync"}, log)
+              return _mcp_block(rpc, reason, phase, protocol) if block else passthrough()
+
+
+          # ------------------------------------------------------------------ inference (http)
+
+          _MODEL_PATH = re.compile(r"^/model/([^/]+)/(invoke|invoke-with-response-stream)$")
+          _CODING_CLIENTS = (("claude-cli/", "claude", "x-claude-code-session-id"),
+                             ("opencode/", "opencode", "x-session-id"),
+                             ("codex", "codex", "session-id"))
+          _OWN_IDS = frozenset({"msg_straiker_block", "chatcmpl-straiker", "resp_straiker"})
+
+
+          def _dialect(path: str) -> tuple:
+              """(dialect, model in the path, path implies a stream)."""
+              path = path.split("?", 1)[0]
+              if path.startswith("/inference/"):
+                  path = path[len("/inference"):]
+              if path.endswith("/v1/messages"):
+                  return "anthropic", None, False
+              if path.endswith("/v1/chat/completions"):
+                  return "openai", None, False
+              if path.endswith("/v1/responses"):
+                  return "responses", None, False
+              m = _MODEL_PATH.match(path)
+              if m:
+                  return "bedrock", urllib.parse.unquote(m.group(1)), m.group(2).endswith("stream")
+              return None, None, False
+
+
+          def _coding_client(headers: dict) -> tuple:
+              ua = (_header(headers, "user-agent") or "").lower()
+              originator = (_header(headers, "originator") or "").lower()
+              for prefix, client, session_header in _CODING_CLIENTS:
+                  if ua.startswith(prefix) or (client == "codex" and originator.startswith("codex")):
+                      return client, _header(headers, session_header)
+              return None, None
+
+
+          def _b64json(text):
+              try:
+                  return json.loads(base64.b64decode(text)) if text else None
+              except (ValueError, TypeError):
+                  return None
+
+
+          def _assistant_reply(dialect: str, body: dict):
+              if dialect in ("anthropic", "bedrock") and isinstance(body.get("content"), list):
+                  return [{"role": "assistant", "content": body["content"]}]
+              if dialect == "openai" and body.get("choices"):
+                  msg = (body["choices"][0] or {}).get("message")
+                  return [msg] if isinstance(msg, dict) else None
+              if dialect == "responses" and isinstance(body.get("output"), list):
+                  return body["output"]
+              return None
+
+
+          def _reply_body(dialect: str, model, text: str, stream: bool) -> tuple:
+              """(content type, body): the block as the model's own completed reply."""
+              if dialect == "openai":
+                  if stream:
+                      chunk = {"id": "chatcmpl-straiker", "object": "chat.completion.chunk", "created": int(time.time()),
+                               "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "content": text},
+                                                            "finish_reason": "content_filter"}]}
+                      return "text/event-stream", "data: %s\n\ndata: [DONE]\n\n" % json.dumps(chunk)
+                  return "application/json", json.dumps({
+                      "id": "chatcmpl-straiker", "object": "chat.completion", "created": int(time.time()), "model": model,
+                      "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
+                                   "finish_reason": "content_filter"}],
+                      "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+              if dialect == "responses":
+                  return "application/json", json.dumps({
+                      "id": "resp_straiker", "object": "response", "status": "completed", "model": model,
+                      "output": [{"type": "message", "role": "assistant", "status": "completed",
+                                  "content": [{"type": "output_text", "text": text, "annotations": []}]}]})
+              message = {"id": "msg_straiker_block", "type": "message", "role": "assistant", "model": model,
+                         "content": [{"type": "text", "text": text}], "stop_reason": "end_turn", "stop_sequence": None,
+                         "usage": {"input_tokens": 0, "output_tokens": 0}}
+              if dialect == "bedrock":
+                  message["amazon-bedrock-guardrailAction"] = "INTERVENED"  # as a Bedrock guardrail reports it
+              if stream and dialect == "anthropic":
+                  events = [
+                      ("message_start", {"type": "message_start", "message": dict(message, content=[])}),
+                      ("content_block_start", {"type": "content_block_start", "index": 0,
+                                               "content_block": {"type": "text", "text": ""}}),
+                      ("content_block_delta", {"type": "content_block_delta", "index": 0,
+                                               "delta": {"type": "text_delta", "text": text}}),
+                      ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                      ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                                         "usage": {"output_tokens": 0}}),
+                      ("message_stop", {"type": "message_stop"}),
+                  ]
+                  return "text/event-stream", "".join("event: %s\ndata: %s\n\n" % (e, json.dumps(d)) for e, d in events)
+              return "application/json", json.dumps(message)
+
+
+          def _error_body(dialect: str, text: str) -> str:
+              """HTTP 403 in the provider's own error format, as AgentCore Policy answers on inference."""
+              if dialect == "anthropic":
+                  return json.dumps({"type": "error", "error": {"type": "permission_error", "message": text}})
+              if dialect in ("openai", "responses"):
+                  return json.dumps({"error": {"message": text, "type": "permission_error", "code": "403"}})
+              return json.dumps({"message": text})
+
+
+          def _http_block(dialect: str, model, text: str, stream: bool, coding_client: bool) -> dict:
+              as_error = (MODEL_BLOCK_STYLE == "error" and not coding_client) or (dialect == "bedrock" and stream)
+              if as_error:
+                  # A Bedrock event stream is binary-framed, so a streamed Bedrock call always gets the error.
+                  status, ctype, body = 403, "application/json", _error_body(dialect, text)
+              else:
+                  status, (ctype, body) = 200, _reply_body(dialect, model, text, stream)
+              return {"interceptorOutputVersion": OUT_VERSION, "http": {"transformedGatewayResponse": {
+                  "statusCode": status, "contentType": ctype, "body": base64.b64encode(body.encode()).decode()}}}
+
+
+          def handle_http(httpev: dict, gateway_arn: str | None, log: dict) -> dict:
+              request = httpev.get("gatewayRequest") or {}
+              response = httpev.get("gatewayResponse")
+              phase = "request" if response is None else "response"
+              path = str(request.get("path") or "")
+              log.update(phase=phase, path=path)
+              passthrough = {"interceptorOutputVersion": OUT_VERSION, "http": {}}
+
+              dialect, path_model, path_stream = _dialect(path)
+              body = _b64json(request.get("body")) if dialect and not path.endswith("/count_tokens") else None
+              if not isinstance(body, dict):
+                  log["decision"] = "pass"
+                  return passthrough
+
+              headers_in = request.get("headers") or {}
+              ident = identity(request, gateway_arn)
+              client, client_session = _coding_client(headers_in)
+              session = client_session or ident["session"]
+              model = body.get("model") or path_model
+              stream = bool(body.get("stream")) or path_stream
+              log.update(dialect=dialect, model=model, stream=stream, user=ident["user"], session=session,
+                         client=client, agent=None if client else ident["agent"])
+              payload = {k: v for k, v in body.items() if k != "user"}  # a client's own "user" field would win
+              payload.setdefault("model", model)
+              payload.update(user_name=ident["user"], session_id=session)
+              headers = ({"X-S6r-Client": client, "X-Claude-Code-Session-Id": session} if client
+                         else {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session})
+
+              if phase == "request":
+                  block, reason = check(payload, headers, log)
+                  if block:
+                      return _http_block(dialect, model, reason, stream, bool(client))
+                  if STRIP_METADATA and dialect == "anthropic" and "metadata" in body:
+                      forwarded = {k: v for k, v in body.items() if k != "metadata"}
+                      log["forwarded"] = "metadata-removed"
+                      return {"interceptorOutputVersion": OUT_VERSION, "http": {"transformedGatewayRequest": {
+                          "body": base64.b64encode(json.dumps(forwarded).encode()).decode()}}}
+                  return passthrough
+
+              ctype = str(response.get("contentType") or _header(response.get("headers"), "content-type") or "")
+              log.update(status=response.get("statusCode"), content_type=ctype)
+              if response.get("isStreamingResponse") or "event-stream" in ctype or "eventstream" in ctype:
+                  log["decision"] = "pass-streamed"   # streamed answers are not checked; see the README
+                  return passthrough
+              if int(response.get("statusCode") or 200) >= 400:
+                  log["decision"] = "pass-error-status"
+                  return passthrough
+              answer = _b64json(response.get("body"))
+              if isinstance(answer, dict) and answer.get("id") in _OWN_IDS:
+                  log["decision"] = "pass-own-block"
+                  return passthrough
+              reply = _assistant_reply(dialect, answer) if isinstance(answer, dict) else None
+              if not reply:
+                  log["decision"] = "pass-no-reply"
+                  return passthrough
+              if dialect == "responses":
+                  prior = payload.get("input")
+                  payload["input"] = ([{"role": "user", "content": prior}] if isinstance(prior, str) else list(prior or [])) + reply
+              else:
+                  payload["messages"] = list(payload.get("messages") or []) + reply
+              block, reason = check(payload, {**headers, "X-Straiker-Phase": "response-sync"}, log)
+              return _http_block(dialect, model, reason, False, bool(client)) if block else passthrough
+
+
+          # ------------------------------------------------------------------ metrics and entry point
+
+          def _metrics(log: dict, gateway_id: str) -> dict | None:
+              """CloudWatch Embedded Metric Format for a log line that recorded a Straiker check."""
+              decision = log.get("decision", "")
+              if "straiker_ms" not in log and not decision.startswith("block"):
+                  return None
+              values = {
+                  "Checks": 1 if "straiker_ms" in log else 0,
+                  "Blocks": 1 if decision.startswith("block") or decision == "fail-closed" else 0,
+                  "Detections": 1 if log.get("action") == "detect" else 0,
+                  "StraikerErrors": 1 if decision.startswith("fail-") else 0,
+                  "FailOpenPasses": 1 if decision == "fail-open" else 0,
+              }
+              units = [{"Name": n, "Unit": "Count"} for n in values]
+              if "straiker_ms" in log:
+                  values["StraikerLatency"] = log["straiker_ms"]
+                  units.append({"Name": "StraikerLatency", "Unit": "Milliseconds"})
+              return {"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+                  "Namespace": NAMESPACE, "Dimensions": [["FunctionName"], ["FunctionName", "GatewayId"]],
+                  "Metrics": units}]}, "FunctionName": FUNCTION_NAME, "GatewayId": gateway_id, **values}
+
+
+          def _gateway_arn(context) -> str | None:
+              cc = getattr(context, "client_context", None)
+              custom = getattr(cc, "custom", None) or {}
+              return custom.get("GATEWAY_ARN")
+
+
+          def _fallback(event: dict, reason: str) -> dict:
+              if "http" in event:
+                  if FAIL_OPEN:
+                      return {"interceptorOutputVersion": OUT_VERSION, "http": {}}
+                  return _http_block("anthropic", None, reason, False, True)
+              mcp = event.get("mcp") or {}
+              request, response = mcp.get("gatewayRequest") or {}, mcp.get("gatewayResponse")
+              if FAIL_OPEN:
+                  if response is None:
+                      return {"interceptorOutputVersion": OUT_VERSION,
+                              "mcp": {"transformedGatewayRequest": {"body": request.get("body")}}}
+                  return {"interceptorOutputVersion": OUT_VERSION, "mcp": {"transformedGatewayResponse": {
+                      "statusCode": response.get("statusCode", 200), "body": response.get("body")}}}
+              rpc = _parse(request.get("body"))
+              return _mcp_block(rpc if isinstance(rpc, dict) else {}, reason,
+                                "request" if response is None else "response", None)
+
+
+          def lambda_handler(event, context):
+              t0 = time.time()
+              gateway_arn = _gateway_arn(context)
+              gateway_id = (gateway_arn or "unknown").rsplit("/", 1)[-1]
+              log: dict = {"straiker": "agentcore-interceptor", "gateway": gateway_id}
+              try:
+                  if "mcp" in event:
+                      log["traffic"] = "mcp"
+                      out = handle_mcp(event["mcp"], gateway_arn, log)
+                  elif "http" in event:
+                      log["traffic"] = "model"
+                      out = handle_http(event["http"], gateway_arn, log)
+                  else:
+                      log.update(traffic="unknown", decision="pass")
+                      out = {"interceptorOutputVersion": OUT_VERSION}
+              except Exception as exc:  # a fault here follows the same policy as an outage
+                  log.update(error="interceptor %s: %s" % (type(exc).__name__, str(exc)[:200]),
+                             decision="fail-open" if FAIL_OPEN else "fail-closed")
+                  out = _fallback(event, UNAVAILABLE_TEXT)
+              log["total_ms"] = round((time.time() - t0) * 1000)
+              print(json.dumps({**log, **(_metrics(log, gateway_id) or {})}, default=str))
+              return out
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+  # Lets AgentCore gateways in this account and Region invoke the interceptor.
+  StraikerInterceptorInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref StraikerInterceptorFunction
+      Action: lambda:InvokeFunction
+      Principal: bedrock-agentcore.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*"
+
+  # A gateway invokes its interceptor as its own service role. The attach function attaches this
+  # policy to the role of each gateway it attaches to, and detaches it again.
+  StraikerInterceptorInvokePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Lets an AgentCore gateway's service role invoke the Straiker interceptor, nothing else.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: InvokeStraikerInterceptor
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !GetAtt StraikerInterceptorFunction.Arn
+
+  StraikerAttachLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/straiker/agentcore-gateway/${AWS::StackName}/attach"
+      RetentionInDays: 30
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+  StraikerAttachRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Attaches and detaches the Straiker interceptor on the named AgentCore gateways.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StraikerAttachInterceptor
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${StraikerAttachLogGroup.Arn}:*"
+              - Sid: Gateways
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetGateway
+                  - bedrock-agentcore:UpdateGateway
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*"
+              # Only the invoke policy above can be attached or detached: never one that grants more.
+              - Sid: InvokePolicyOnGatewayRoles
+                Effect: Allow
+                Action:
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
+                Condition:
+                  ArnEquals:
+                    iam:PolicyARN: !Ref StraikerInterceptorInvokePolicy
+              # UpdateGateway re-sends each gateway's own service role unchanged.
+              - Sid: GatewayServiceRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: bedrock-agentcore.amazonaws.com
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+  StraikerAttachFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: CloudFormation custom resource that attaches the Straiker interceptor to AgentCore gateways.
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.lambda_handler
+      MemorySize: 256
+      Timeout: 900
+      Role: !GetAtt StraikerAttachRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref StraikerAttachLogGroup
+        LogFormat: Text
+      Code:
+        ZipFile: |
+          """CloudFormation custom resource: attach the Straiker interceptor to AgentCore gateways.
+
+          Create adds one interceptor configuration (REQUEST and RESPONSE, request headers passed) for
+          the interceptor function to each gateway; Update attaches to gateways added to the list and
+          detaches from gateways removed from it; Delete detaches. Other interceptor configurations on a
+          gateway are left as they are. A gateway accepts one interceptor per interception point, so if
+          another function already holds REQUEST or RESPONSE on a gateway, the operation fails and that
+          gateway is not changed.
+
+          UpdateGateway replaces the gateway's whole configuration, so the gateway is read and written
+          back whole, with only `interceptorConfigurations` changed. Both calls are signed REST requests
+          rather than SDK calls so that every field the service returns is written back, including ones
+          newer than the SDK in the Lambda runtime.
+
+          A gateway invokes its interceptor as its own service role, so attaching also attaches the
+          stack's invoke policy (lambda:InvokeFunction on the interceptor, nothing else) to that role,
+          before the gateway is changed; detaching removes it after, unless another attached gateway
+          still uses the role.
+
+          Resource properties: InterceptorArn, InvokePolicyArn, GatewayIdentifiers (ids or ARNs), Region.
+          """
+          import json
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          import boto3
+          from botocore.auth import SigV4Auth
+          from botocore.awsrequest import AWSRequest
+
+          POINTS = ("REQUEST", "RESPONSE")
+          # GetGateway fields that UpdateGateway does not take.
+          READ_ONLY = {"createdAt", "updatedAt", "gatewayArn", "gatewayId", "gatewayUrl", "status", "statusReasons",
+                       "webAclArn", "workloadIdentityDetails"}
+          WAIT_S = 600
+
+
+          class Api:
+              """GetGateway and UpdateGateway on the AgentCore control plane, as signed REST calls, and
+              the invoke policy on gateway service roles."""
+
+              def __init__(self, region, session=None):
+                  self.region = region
+                  self.session = session or boto3.session.Session()
+                  self.host = "bedrock-agentcore-control.%s.amazonaws.com" % region
+                  self.iam = self.session.client("iam")
+
+              def attach_policy(self, role_arn, policy_arn):
+                  self.iam.attach_role_policy(RoleName=role_arn.rsplit("/", 1)[-1], PolicyArn=policy_arn)
+
+              def detach_policy(self, role_arn, policy_arn):
+                  try:
+                      self.iam.detach_role_policy(RoleName=role_arn.rsplit("/", 1)[-1], PolicyArn=policy_arn)
+                  except self.iam.exceptions.NoSuchEntityException:
+                      pass
+
+              def _call(self, method, gateway_id, body=None):
+                  url = "https://%s/gateways/%s/" % (self.host, urllib.parse.quote(gateway_id, safe=""))
+                  data = json.dumps(body).encode() if body is not None else None
+                  req = AWSRequest(method=method, url=url, data=data,
+                                   headers={"Content-Type": "application/json"} if data else {})
+                  SigV4Auth(self.session.get_credentials().get_frozen_credentials(), "bedrock-agentcore",
+                            self.region).add_auth(req)
+                  http_req = urllib.request.Request(url, data=data, method=method, headers=dict(req.headers.items()))
+                  try:
+                      with urllib.request.urlopen(http_req, timeout=60) as r:
+                          return json.loads(r.read() or b"{}")
+                  except urllib.error.HTTPError as e:
+                      raise RuntimeError("%s %s: HTTP %d %s" % (method, gateway_id, e.code, e.read()[:300].decode("utf-8", "replace")))
+
+              def get(self, gateway_id):
+                  return self._call("GET", gateway_id)
+
+              def put(self, gateway_id, body):
+                  return self._call("PUT", gateway_id, body)
+
+
+          def gateway_id(identifier, region):
+              """A gateway id, from an id or an ARN in this Region."""
+              identifier = identifier.strip()
+              if identifier.startswith("arn:"):
+                  parts = identifier.split(":")
+                  if len(parts) < 6 or not parts[5].startswith("gateway/"):
+                      raise ValueError("Not an AgentCore gateway ARN: %s" % identifier)
+                  if parts[3] != region:
+                      raise ValueError("Gateway %s is in %s; deploy this stack in that Region" % (identifier, parts[3]))
+                  return parts[5].split("/", 1)[1]
+              return identifier
+
+
+          def ours(config, interceptor_arn):
+              return ((config.get("interceptor") or {}).get("lambda") or {}).get("arn") == interceptor_arn
+
+
+          def with_interceptor(configs, interceptor_arn, gateway):
+              """The gateway's interceptor list with ours added (or replaced), others unchanged."""
+              others = [c for c in configs or [] if not ours(c, interceptor_arn)]
+              for c in others:
+                  taken = set(c.get("interceptionPoints") or []) & set(POINTS)
+                  if taken:
+                      raise RuntimeError(
+                          "Gateway %s already has a %s interceptor (%s). AgentCore Gateway takes one interceptor per "
+                          "interception point; detach it, or chain it into one function, then retry."
+                          % (gateway, "/".join(sorted(taken)), ((c.get("interceptor") or {}).get("lambda") or {}).get("arn")))
+              return others + [{"interceptor": {"lambda": {"arn": interceptor_arn}}, "interceptionPoints": list(POINTS),
+                                "inputConfiguration": {"passRequestHeaders": True}}]
+
+
+          def without_interceptor(configs, interceptor_arn):
+              return [c for c in configs or [] if not ours(c, interceptor_arn)]
+
+
+          def writable(gateway):
+              return {k: v for k, v in gateway.items() if k not in READ_ONLY and v is not None}
+
+
+          def wait_ready(api, gid, deadline):
+              while True:
+                  g = api.get(gid)
+                  status = g.get("status")
+                  if status == "READY":
+                      return g
+                  if status in ("FAILED", "UPDATE_UNSUCCESSFUL") or time.time() > deadline:
+                      raise RuntimeError("Gateway %s is %s: %s" % (gid, status, g.get("statusReasons")))
+                  time.sleep(5)
+
+
+          IAM_PROPAGATION_S = 15
+
+
+          def set_interceptor(api, gid, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=()):
+              """Attach or detach on one gateway. Returns the gateway's service role ARN."""
+              gateway = wait_ready(api, gid, deadline)
+              role = gateway.get("roleArn")
+              current = gateway.get("interceptorConfigurations") or []
+              wanted = (with_interceptor(current, interceptor_arn, gid) if attach
+                        else without_interceptor(current, interceptor_arn))
+              if attach and policy_arn and role:
+                  api.attach_policy(role, policy_arn)  # before the gateway can call the interceptor
+                  if wanted != current:
+                      time.sleep(IAM_PROPAGATION_S)
+              if wanted != current:
+                  body = writable(gateway)
+                  if wanted:
+                      body["interceptorConfigurations"] = wanted
+                  else:
+                      body.pop("interceptorConfigurations", None)
+                  api.put(gid, body)
+                  wait_ready(api, gid, deadline)
+              if not attach and policy_arn and role and role not in keep_roles:
+                  api.detach_policy(role, policy_arn)
+              return role
+
+
+          def respond(event, context, status, data=None, reason=None):
+              body = json.dumps({
+                  "Status": status, "Reason": (reason or "See CloudWatch log stream %s" % context.log_stream_name)[:3500],
+                  "PhysicalResourceId": event.get("PhysicalResourceId") or "straiker-agentcore-attach-%s" % event["LogicalResourceId"],
+                  "StackId": event["StackId"], "RequestId": event["RequestId"],
+                  "LogicalResourceId": event["LogicalResourceId"], "Data": data or {}}).encode()
+              req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                           headers={"Content-Type": "", "Content-Length": str(len(body))})
+              urllib.request.urlopen(req, timeout=30).read()
+
+
+          def ids(props, region):
+              raw = props.get("GatewayIdentifiers") or []
+              if isinstance(raw, str):
+                  raw = raw.split(",")
+              return [gateway_id(x, region) for x in raw if x and x.strip()]
+
+
+          def roles_of(api, gids):
+              roles = set()
+              for gid in gids:
+                  try:
+                      roles.add(api.get(gid).get("roleArn"))
+                  except RuntimeError:
+                      pass
+              return roles
+
+
+          def detach(api, gid, arn, policy, deadline, keep_roles=()):
+              try:
+                  set_interceptor(api, gid, arn, False, deadline, policy, keep_roles)
+              except RuntimeError as e:
+                  if "HTTP 404" not in str(e):  # a gateway deleted first needs nothing
+                      raise
+
+
+          def handle(event, api, region, deadline):
+              props = event.get("ResourceProperties") or {}
+              arn, policy = props["InterceptorArn"], props.get("InvokePolicyArn")
+              kind = event["RequestType"]
+              if kind == "Delete":
+                  for gid in ids(props, region):
+                      detach(api, gid, arn, policy, deadline)
+                  return {"AttachedGatewayIds": ""}
+              new = ids(props, region)
+              if not new:
+                  raise ValueError("GatewayIdentifiers is empty: name at least one AgentCore gateway")
+              if kind == "Update":
+                  # Detach first: a replaced function's old configuration would hold both points.
+                  old_props = event.get("OldResourceProperties") or {}
+                  old_arn, old_policy = old_props.get("InterceptorArn", arn), old_props.get("InvokePolicyArn")
+                  keep = roles_of(api, new) if old_policy == policy else set()
+                  for gid in ids(old_props, region):
+                      if gid not in new or old_arn != arn:
+                          detach(api, gid, old_arn, old_policy, deadline, keep)
+              attached = []
+              try:
+                  for gid in new:
+                      set_interceptor(api, gid, arn, True, deadline, policy)
+                      attached.append(gid)
+              except Exception:
+                  if kind == "Create":  # leave no gateway half-attached by a stack that failed to create
+                      for gid in attached:
+                          detach(api, gid, arn, policy, deadline)
+                  raise
+              return {"AttachedGatewayIds": ",".join(new)}
+
+
+          def lambda_handler(event, context):
+              print(json.dumps({k: event.get(k) for k in ("RequestType", "LogicalResourceId", "ResourceProperties",
+                                                          "OldResourceProperties")}))
+              region = event.get("ResourceProperties", {}).get("Region") or boto3.session.Session().region_name
+              deadline = time.time() + min(WAIT_S, context.get_remaining_time_in_millis() / 1000.0 - 30)
+              try:
+                  data = handle(event, Api(region), region, deadline)
+                  respond(event, context, "SUCCESS", data)
+              except Exception as exc:  # report every failure to CloudFormation, never leave it waiting
+                  print("attach failed: %s: %s" % (type(exc).__name__, exc))
+                  respond(event, context, "FAILED", reason="%s: %s" % (type(exc).__name__, exc))
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+  StraikerGatewayAttachment:
+    Type: Custom::StraikerAgentCoreInterceptor
+    DependsOn:
+      - StraikerInterceptorInvokePermission
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      InterceptorArn: !GetAtt StraikerInterceptorFunction.Arn
+      InvokePolicyArn: !Ref StraikerInterceptorInvokePolicy
+      GatewayIdentifiers: !Ref GatewayIdentifiers
+      Region: !Ref AWS::Region
+
+  StraikerUnavailableAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        Straiker could not be reached or did not answer in time. Calls were stopped (fail closed)
+        or let through unchecked (fail open).
+      Namespace: Straiker/AgentCoreGateway
+      MetricName: StraikerErrors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StraikerInterceptorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-gateway
+
+Outputs:
+  InterceptorFunctionArn:
+    Description: ARN of the interceptor Lambda function.
+    Value: !GetAtt StraikerInterceptorFunction.Arn
+  AttachedGatewayIds:
+    Description: AgentCore gateways the interceptor is attached to.
+    Value: !GetAtt StraikerGatewayAttachment.AttachedGatewayIds
+  MetricNamespace:
+    Description: CloudWatch namespace of the interceptor's metrics.
+    Value: Straiker/AgentCoreGateway
+  StraikerApiKeySecretArn:
+    Description: Secrets Manager secret the interceptor reads the Straiker key from.
+    Value: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+  InterceptorLogGroupName:
+    Description: CloudWatch Logs group with one line per checked call.
+    Value: !Ref StraikerInterceptorLogGroup
+  StraikerUnavailableAlarmName:
+    Description: Alarm that fires when Straiker could not answer.
+    Value: !Ref StraikerUnavailableAlarm
+  InterceptorInvokePolicyArn:
+    Description: Managed policy that lets a gateway's service role invoke the interceptor (attached for you to each named gateway).
+    Value: !Ref StraikerInterceptorInvokePolicy
