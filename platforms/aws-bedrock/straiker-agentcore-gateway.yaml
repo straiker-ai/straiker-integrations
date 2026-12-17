@@ -47,7 +47,7 @@ Parameters:
       Gateway IDs only (letters, digits and hyphens), comma-separated without spaces; not ARNs.
     Description: >
       Comma-separated AgentCore gateway IDs (the last part of each gateway ARN), in this account
-      and Region, to protect. At least one; up to 25.
+      and Region, to protect. At least one.
 
   StraikerApiKey:
     Type: String
@@ -79,8 +79,9 @@ Parameters:
     Default: "false"
     AllowedValues: ["false", "true"]
     Description: >
-      What happens to a call the interceptor cannot read (an unknown format, a body that does not
-      decode). false stops it; true lets it through unchecked. Turn it on only for traffic in
+      What happens to a call the interceptor cannot parse (an unknown format, a body that does not
+      decode). false stops it; true lets it through unchecked. A call it did read but Straiker
+      scored nothing in, even on a re-check, is always stopped. Turn it on only for traffic in
       formats this integration does not know: every call it lets through is unchecked.
 
   TimeoutMs:
@@ -273,19 +274,20 @@ Resources:
           called. A block on the response side replaces the result before the client sees it.
 
           A call whose Straiker reply reports no events (0 scored, 0 replayed) is checked again as a plain
-          conversation: one user message holding the call's user, assistant and tool text, with no system
-          prompt and no tools, under the application's agent name; on the answer side, that message and
-          the answer as the assistant's. The re-check's verdict stands; if it too scores nothing, the call
-          is unreadable.
+          conversation under the application's agent name: the same messages with their roles, as text
+          blocks (tool calls and results kept), without system turns, tool definitions or Claude Code's
+          compaction instruction, every user text labelled; on the answer side, the answer after them. The
+          re-check's verdict stands; if it too scores nothing, the call is blocked. A coding agent gets an
+          HTTP 400 error, not a reply it would keep, for any block that is not a verdict on a scored call.
 
           Three conditions are kept apart:
             Straiker unavailable  connection error, timeout, HTTP 5xx, 408, 425 or 429, or a reply with no
                                   decision: FAIL_OPEN decides.
             Straiker refused      any other HTTP status (a wrong or revoked key), or no key to send: always
                                   blocked.
-            Unreadable            traffic the interceptor cannot read (any error while reading it), or whose
-                                  re-check also reports no events: ALLOW_UNREADABLE decides, blocked by
-                                  default.
+            Unreadable            traffic the interceptor cannot parse (any error while reading it):
+                                  ALLOW_UNREADABLE decides, blocked by default. A call it did read that
+                                  Straiker scores nothing in, even on the re-check, is always blocked.
 
           Environment:
 
@@ -362,6 +364,7 @@ Resources:
           UNREADABLE_TEXT = "This call could not be read for the Straiker security check, so it was stopped."
           REFUSED_TEXT = "The Straiker security check refused the request (check the Straiker API key), so this call was stopped."
           NO_KEY_TEXT = "The Straiker API key could not be read, so this call was stopped."
+          UNSCORED_TEXT = "The Straiker security check could not assess this call, so it was stopped."
           KEY_TTL_S = 300
           REDACTED = "[redacted]"
           # Statuses that mean Straiker is unavailable for now; every other non-200 is a refusal.
@@ -580,27 +583,32 @@ Resources:
           def check(payload: dict, headers: dict, log: dict, recheck=None) -> tuple[bool, str]:
               """Send one call to Straiker. Returns (block, reason).
 
-              recheck, when given, is (headers, build): build() returns the plain conversation of the call
-              (see recheck_body) or None when it has no text. It is used only when the reply reports no
-              events."""
+              recheck, when given, is (headers, build, text): build() returns the call as a plain
+              conversation (see recheck_body), or None when it has no text; text() is the call's visible
+              text. It is used only when the reply reports no events.
+
+              log["policy_block"] is set only for a block that is Straiker's verdict on a call it scored:
+              every other block (a re-check's, an outage, a refused key, unreadable traffic) is not, and a
+              coding agent then gets an error rather than a reply it would keep (see handle_http)."""
               asked = _ask(payload, headers, log)
               if asked[0] == "decided":
                   return asked[1], asked[2]
               _, block, reason, answer = asked
               _record(log, answer, block)
-              if block:
-                  return True, reason or DEFAULT_BLOCK_TEXT
               scored, replayed = _events(answer)
+              if block:
+                  log["policy_block"] = bool(scored or replayed)
+                  return True, reason or DEFAULT_BLOCK_TEXT
               if scored or replayed:
                   return False, ""
-              # The reply reports no events: an unread call is not an allowed one. Check its text again,
-              # as a plain conversation.
+              # The reply reports no events: an unread call is not an allowed one. Check it again, as a
+              # plain conversation.
+              if recheck and _quota_probe(recheck[2]()):
+                  log["decision"] = "pass-quota-probe"  # a call whose whole text is "quota": nothing to hide
+                  return False, ""
               body = recheck[1]() if recheck else None
               if body is None:
-                  return unreadable(log, "Straiker read nothing in the call")
-              if _quota_probe(body):
-                  log["decision"] = "pass-quota-probe"  # Claude Code's one-word quota check: nothing to hide
-                  return False, ""
+                  return unreadable(log, "the call has no text to check")
               log["recheck"] = True
               asked = _ask(body, recheck[0], log, "recheck_")
               log["straiker_ms"] = log.get("straiker_ms", 0) + log.get("recheck_straiker_ms", 0)
@@ -608,18 +616,21 @@ Resources:
                   return asked[1], asked[2]
               _, block, reason, answer = asked
               _record(log, answer, block, "recheck_")
-              log["decision"] = "block" if block else "allow"
               if block:
+                  log["decision"] = "block"
                   return True, reason or DEFAULT_BLOCK_TEXT
               if any(_events(answer)):
+                  log["decision"] = "allow"
                   return False, ""
-              return unreadable(log, "Straiker read nothing in the call, nor in its plain re-check")
+              # The interceptor read the call, and Straiker scored nothing in it twice: always stopped,
+              # whatever AllowUnreadable says (that setting is for traffic the interceptor cannot read).
+              log.update(decision="block-unscored", error="no events on the call or its re-check")
+              return True, UNSCORED_TEXT
 
 
-          def _quota_probe(body: dict) -> bool:
-              """Claude Code's quota probe: a call whose whole text is the one word "quota"."""
-              msgs = body.get("messages") or []
-              return len(msgs) == 1 and visible_text(msgs).strip().lower() == "quota"
+          def _quota_probe(text: str) -> bool:
+              """Claude Code's quota probe, or any call whose whole visible text is the one word "quota"."""
+              return text.strip().lower() == "quota"
 
 
           def _sig(request_id, phase: str) -> str:
@@ -696,14 +707,12 @@ Resources:
                                   "Your task is to create a detailed summary of the conversation so far")
 
 
-          def visible_text(items, newest_first: bool = False) -> str:
-              """The user, assistant and tool text of conversation items, without system turns: in order,
-              or newest first."""
+          def visible_text(items) -> str:
+              """The user, assistant and tool text of conversation items, in order, without system turns."""
               out: list = []
               for item in items if isinstance(items, list) else []:
                   _item_texts(item, out)
-              texts = [t for t in (str(x).strip() for x in out) if t]
-              return "\n\n".join(reversed(texts) if newest_first else texts)
+              return "\n\n".join(t for t in (str(x).strip() for x in out) if t)
 
 
           def conversation_items(payload: dict) -> list:
@@ -713,20 +722,123 @@ Resources:
               return [{"role": "user", "content": inp}] if isinstance(inp, str) else (inp if isinstance(inp, list) else [])
 
 
-          def recheck_body(prompt_items, user: str, session: str, answer_items=None) -> dict | None:
-              """The call as a plain conversation: one user message with its text (no system prompt, no
-              tools), newest first so what this call adds is read first, and on the answer side the answer
-              as the assistant's message. Each is one text block. None: the call has no text."""
-              prompt = visible_text(prompt_items, newest_first=True)
-              for instruction in _CLIENT_INSTRUCTIONS:
-                  prompt = prompt.replace(instruction, "")
-              prompt = prompt.strip()
-              answer = visible_text(answer_items) if answer_items is not None else ""
-              if not prompt and not answer:
+          LABEL = "Message:\n"  # starts every user text of a re-check, so none starts as a client's own prompt does
+
+
+          def _strip_instructions(text: str) -> str:
+              """Text without Claude Code's compaction instruction, however often it is nested."""
+              while True:
+                  stripped = text
+                  for instruction in _CLIENT_INSTRUCTIONS:
+                      stripped = stripped.replace(instruction, "")
+                  if stripped == text:
+                      return text
+                  text = stripped
+
+
+          def _args(value) -> dict:
+              if isinstance(value, dict):
+                  return value
+              if isinstance(value, str):
+                  try:
+                      parsed = json.loads(value)
+                      return parsed if isinstance(parsed, dict) else {"arguments": value}
+                  except (ValueError, RecursionError):
+                      return {"arguments": value}
+              return {} if value is None else {"arguments": value}
+
+
+          def _text_blocks(content) -> list:
+              out: list = []
+              _block_texts(content, out)
+              return [{"type": "text", "text": str(t)} for t in out]
+
+
+          def _tool_use(call_id, name, args) -> dict:
+              return {"type": "tool_use", "id": str(call_id or "toolu_recheck"), "name": str(name or ""), "input": _args(args)}
+
+
+          def _tool_result(call_id, content, is_error=False) -> dict:
+              return {"type": "tool_result", "tool_use_id": str(call_id or "toolu_recheck"), "content": _text_blocks(content),
+                      "is_error": bool(is_error)}
+
+
+          def _content_blocks(content) -> list:
+              """A message's content as text blocks, with its tool calls and results kept as such."""
+              if isinstance(content, (str, dict)):
+                  content = [content]
+              out = []
+              for b in content if isinstance(content, list) else []:
+                  kind = b.get("type") if isinstance(b, dict) else None
+                  if kind in ("tool_use", "server_tool_use", "mcp_tool_use"):
+                      out.append(_tool_use(b.get("id"), b.get("name"), b.get("input")))
+                  elif kind in ("tool_result", "web_search_tool_result", "mcp_tool_result"):
+                      out.append(_tool_result(b.get("tool_use_id"), b.get("content"), b.get("is_error")))
+                  else:
+                      out += _text_blocks([b])
+              return out
+
+
+          def _recheck_message(item):
+              """One conversation item (Anthropic or OpenAI message, Responses item) as (role, blocks)."""
+              if isinstance(item, str):
+                  return "user", [{"type": "text", "text": item}]
+              if not isinstance(item, dict) or item.get("role") in ("system", "developer"):
                   return None
-              messages = [{"role": "user", "content": [{"type": "text", "text": prompt or "(no text)"}]}]
-              if answer:
-                  messages.append({"role": "assistant", "content": [{"type": "text", "text": answer}]})
+              kind, role = item.get("type"), item.get("role")
+              if kind in ("function_call", "custom_tool_call", "mcp_call", "local_shell_call"):
+                  return "assistant", [_tool_use(item.get("call_id") or item.get("id"), item.get("name"),
+                                                 item.get("arguments", item.get("input", item.get("action"))))]
+              if kind in ("function_call_output", "custom_tool_call_output", "mcp_call_output", "local_shell_call_output"):
+                  return "user", [_tool_result(item.get("call_id") or item.get("id"), item.get("output"))]
+              if role == "tool":  # an OpenAI tool message
+                  return "user", [_tool_result(item.get("tool_call_id"), item.get("content"))]
+              blocks = _content_blocks(item.get("content"))
+              if kind == "reasoning":
+                  blocks += _text_blocks(item.get("summary"))
+              for extra in ("refusal", "reasoning_content"):
+                  if isinstance(item.get(extra), str):
+                      blocks.append({"type": "text", "text": item[extra]})
+              for call in item.get("tool_calls") if isinstance(item.get("tool_calls"), list) else []:
+                  fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else {}
+                  blocks.append(_tool_use(call.get("id") if isinstance(call, dict) else None, fn.get("name"), fn.get("arguments")))
+              if isinstance(item.get("function_call"), dict):
+                  fc = item["function_call"]
+                  blocks.append(_tool_use("function_call", fc.get("name"), fc.get("arguments")))
+              return ("assistant" if role == "assistant" else "user"), blocks
+
+
+          def _clean(blocks: list, role: str) -> list:
+              """Text without the compaction instruction and without empty parts; user text labelled."""
+              out = []
+              for b in blocks:
+                  if b["type"] == "text":
+                      text = _strip_instructions(b["text"]).strip()
+                      if text:
+                          out.append({"type": "text", "text": (LABEL + text) if role == "user" else text})
+                  elif b["type"] == "tool_result":
+                      b = dict(b, content=[{"type": "text", "text": t} for t in
+                                           (_strip_instructions(c["text"]).strip() for c in b["content"]) if t])
+                      out.append(b)
+                  else:
+                      out.append(b)
+              return out
+
+
+          def recheck_body(prompt_items, user: str, session: str, answer_items=None) -> dict | None:
+              """The call as a plain conversation: its messages in order, with their roles, as text blocks
+              (tool calls and results kept as such), without system turns, tool definitions or Claude Code's
+              compaction instruction; on the answer side, the answer after them. None: the call has no
+              text."""
+              messages = []
+              for item in list(prompt_items if isinstance(prompt_items, list) else []) + list(answer_items or []):
+                  converted = _recheck_message(item)
+                  if converted:
+                      blocks = _clean(converted[1], converted[0])
+                      if blocks:
+                          messages.append({"role": converted[0], "content": blocks})
+              if not messages:
+                  return None
               return {"messages": messages, "user_name": user, "session_id": session}
 
 
@@ -1078,7 +1190,8 @@ Resources:
               result_headers = {**headers, "X-Straiker-Phase": "response-sync"}
 
               def turn_check(turn, hdrs):
-                  return check(turn, hdrs, log, (headers, lambda: recheck_body(turn["messages"], ident["user"], ident["session"])))
+                  return check(turn, hdrs, log, (headers, lambda: recheck_body(turn["messages"], ident["user"], ident["session"]),
+                                                 lambda: visible_text(turn["messages"])))
 
               def result_check(result):
                   return turn_check(_mcp_turn(rpc, ident, request_id, log, result), result_headers)
@@ -1379,8 +1492,11 @@ Resources:
               if isinstance(obj, list):
                   return [_scrub(v) for v in obj]
               if isinstance(obj, str) and "://" in obj:
-                  return _scrub_url(obj)
+                  return _URL_IN_TEXT.sub(lambda m: _scrub_url(m.group(0)), obj)  # a URL alone, or inside prose
               return obj
+
+
+          _URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>()\[\]{}]+")
 
 
           def redact(body: dict) -> dict:
@@ -1490,6 +1606,11 @@ Resources:
                           raise Unreadable("an image in S3 cannot be read for the check")
                       out.append({"type": "image", "source": {"type": "base64", "media_type": "image/%s" % str(img.get("format", "png")).lower(),
                                                               "data": base64.b64encode(data).decode()}})
+                  elif isinstance(c.get("searchResult"), dict):
+                      sr = c["searchResult"]
+                      parts = [str(sr.get(k)) for k in ("title", "source") if sr.get(k)]
+                      parts += [str(p.get("text", "")) for p in sr.get("content") or [] if isinstance(p, dict)]
+                      out.append({"type": "text", "text": "\n".join(parts)})
                   elif isinstance(c.get("citationsContent"), dict):
                       out.append({"type": "text", "text": "".join(str(p.get("text", "")) for p in c["citationsContent"].get("content") or []
                                                                   if isinstance(p, dict))})
@@ -1973,9 +2094,23 @@ Resources:
               return json.dumps({"message": text})
 
 
-          def _http_block(dialect: str, family, model, text: str, stream: bool, coding_client: bool, request_id) -> dict:
-              as_error = (MODEL_BLOCK_STYLE == "error" and not coding_client) or (dialect in ("bedrock", "converse") and stream)
-              if as_error:
+          def _request_error_body(dialect: str, text: str) -> str:
+              """HTTP 400 in the provider's own invalid-request format."""
+              if dialect == "anthropic":
+                  return json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": text}})
+              if dialect in ("openai", "responses"):
+                  return json.dumps({"error": {"message": text, "type": "invalid_request_error", "param": None, "code": None}})
+              return json.dumps({"message": text})
+
+
+          def _http_block(dialect: str, family, model, text: str, stream: bool, coding_client: bool, request_id,
+                          policy_block: bool = True) -> dict:
+              if coding_client and not policy_block:
+                  # A coding agent keeps a reply as the model's own words: a compaction would replace the
+                  # whole conversation with it. A block that is not a verdict on what the call says (an
+                  # outage, a re-check, unreadable traffic) is an error instead, and the conversation stays.
+                  status, ctype, body = 400, "application/json", _request_error_body(dialect, text)
+              elif (MODEL_BLOCK_STYLE == "error" and not coding_client) or (dialect in ("bedrock", "converse") and stream):
                   # A Bedrock event stream is binary-framed, so a streamed Bedrock call always gets the error.
                   status, ctype, body = 403, "application/json", _error_body(dialect, text)
               else:
@@ -2054,7 +2189,8 @@ Resources:
               recheck_headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session}
 
               def blocked(reason, streamed=stream):
-                  return _http_block(dialect, family, model, reason, streamed, bool(client), request_id)
+                  return _http_block(dialect, family, model, reason, streamed, bool(client), request_id,
+                                     bool(log.get("policy_block")))
 
               try:
                   payload = {k: v for k, v in check_body(dialect, family, body).items() if k != "user"}
@@ -2067,7 +2203,8 @@ Resources:
               if phase == "request":
                   items = conversation_items(payload)
                   block, reason = check(payload, headers, log,
-                                        (recheck_headers, lambda: recheck_body(items, ident["user"], session)))
+                                        (recheck_headers, lambda: recheck_body(items, ident["user"], session),
+                                         lambda: visible_text(items)))
                   if block:
                       return blocked(reason)
                   if STRIP_METADATA and dialect == "anthropic" and by_path and "metadata" in body:
@@ -2124,7 +2261,8 @@ Resources:
               else:
                   payload["messages"] = list(payload.get("messages") or []) + reply
               block, reason = check(payload, {**headers, "X-Straiker-Phase": "response-sync"}, log,
-                                    (recheck_headers, lambda: recheck_body(items, ident["user"], session, reply)))
+                                    (recheck_headers, lambda: recheck_body(items, ident["user"], session, reply),
+                                     lambda: visible_text(list(items) + list(reply))))
               return blocked(reason, streamed) if block else passthrough
 
 
@@ -2171,8 +2309,14 @@ Resources:
                   httpev = event.get("http") if isinstance(event.get("http"), dict) else {}
                   request = httpev.get("gatewayRequest") if isinstance(httpev.get("gatewayRequest"), dict) else {}
                   dialect, model, stream, _ = dialect_of(str(request.get("path") or ""), {})
-                  return _http_block(dialect if dialect not in (None, "count_tokens") else "anthropic", None, model, reason,
-                                     stream, False, request_id)
+                  dialect = dialect if dialect not in (None, "count_tokens") else "anthropic"
+                  try:  # a coding agent gets an error it will not keep as the model's answer
+                      headers = request.get("headers") or {}
+                      body = _json_body(_decode(request.get("body"), _header(headers, "content-encoding")))
+                      coding = bool(_coding_client(headers, dialect, body if isinstance(body, dict) else {})[0])
+                  except Exception:
+                      coding = False
+                  return _http_block(dialect, None, model, reason, stream, coding, request_id, policy_block=False)
               mcp = event.get("mcp") if isinstance(event.get("mcp"), dict) else {}
               request = mcp.get("gatewayRequest") if isinstance(mcp.get("gatewayRequest"), dict) else {}
               response = mcp.get("gatewayResponse") if isinstance(mcp.get("gatewayResponse"), dict) else None
@@ -2349,7 +2493,8 @@ Resources:
           stack can still be deleted.
 
           Gateways are changed together: every gateway is read, then written, then waited on as a group,
-          so a stack covers dozens of gateways within the custom resource's time.
+          so a stack covers dozens of gateways within the custom resource's time. Throttling, server and
+          network errors are retried with backoff on every call.
 
           The same function also answers a lookup resource (Action: Lookup) that returns the named
           gateways' service roles, so the stack can allow iam:PassRole on exactly those roles.
@@ -2424,6 +2569,8 @@ Resources:
                           return json.loads(r.read() or b"{}")
                   except urllib.error.HTTPError as e:
                       raise RuntimeError("%s %s: HTTP %d %s" % (method, gateway_id, e.code, e.read()[:300].decode("utf-8", "replace")))
+                  except (urllib.error.URLError, OSError) as e:  # retried like a throttle (see with_retries)
+                      raise RuntimeError("%s %s: network error %s" % (method, gateway_id, e))
 
               def get(self, gateway_id):
                   return self._call("GET", gateway_id)
@@ -2476,9 +2623,32 @@ Resources:
               return {k: v for k, v in gateway.items() if k not in READ_ONLY and v is not None}
 
 
+          THROTTLE_RETRIES = 8
+
+
+          def retryable(error) -> bool:
+              """Throttling, a server error or a network error: worth another try."""
+              return isinstance(error, RuntimeError) and bool(re.search(r"HTTP (429|5\d\d)\b|network error", str(error)))
+
+
+          def backoff(attempt: int) -> float:
+              return float(min(2 ** attempt, 20))
+
+
+          def with_retries(fn, deadline, *args):
+              """fn(*args), retried with backoff on throttling and server errors while time allows."""
+              for attempt in range(THROTTLE_RETRIES):
+                  try:
+                      return fn(*args)
+                  except RuntimeError as e:
+                      if not retryable(e) or attempt == THROTTLE_RETRIES - 1 or time.time() + backoff(attempt) > deadline:
+                          raise
+                      time.sleep(backoff(attempt))
+
+
           def wait_ready(api, gid, deadline, accept=("READY",)):
               while True:
-                  g = api.get(gid)
+                  g = with_retries(api.get, deadline, gid)
                   status = g.get("status")
                   if status in accept:
                       return g
@@ -2499,13 +2669,20 @@ Resources:
 
 
           def _put(api, gid, body, deadline):
-              for attempt in range(PERMISSION_RETRIES):  # a just-created permission can take minutes to apply
+              denied = throttled = 0
+              while True:
                   try:
                       return api.put(gid, body)
                   except RuntimeError as e:
-                      if "HTTP 403" not in str(e) or attempt == PERMISSION_RETRIES - 1 or time.time() + 10 > deadline:
+                      # A just-created permission can take minutes to apply; throttling takes a backoff.
+                      if "HTTP 403" in str(e) and denied < PERMISSION_RETRIES - 1 and time.time() + 10 <= deadline:
+                          denied += 1
+                          time.sleep(10)
+                      elif retryable(e) and throttled < THROTTLE_RETRIES - 1 and time.time() + backoff(throttled) <= deadline:
+                          time.sleep(backoff(throttled))
+                          throttled += 1
+                      else:
                           raise
-                      time.sleep(10)
 
 
           def apply(api, gids, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=(), skip=None, changed=None,
@@ -2527,7 +2704,7 @@ Resources:
                   waiting = []
                   for gid in pending:
                       try:
-                          g = api.get(gid)
+                          g = with_retries(api.get, deadline, gid)
                           status = g.get("status")
                           if status in accept:
                               ready[gid] = g
@@ -2600,7 +2777,7 @@ Resources:
               role = None
               apply(api, [gid], interceptor_arn, attach, deadline, policy_arn, keep_roles)
               try:
-                  role = api.get(gid).get("roleArn")
+                  role = with_retries(api.get, deadline, gid).get("roleArn")
               except RuntimeError:
                   pass
               return role
@@ -2624,13 +2801,14 @@ Resources:
               return [gateway_id(x, region) for x in raw if x and x.strip()]
 
 
-          def roles_of(api, gids):
+          def roles_of(api, gids, deadline):
               roles = set()
               for gid in gids:
                   try:
-                      roles.add(api.get(gid).get("roleArn"))
-                  except RuntimeError:
-                      pass
+                      roles.add(with_retries(api.get, deadline, gid).get("roleArn"))
+                  except RuntimeError as e:
+                      if not gone(e):
+                          raise
               return roles
 
 
@@ -2648,7 +2826,7 @@ Resources:
                       "RoleArns": "arn:%s:iam::%s:role/none-deleted" % (partition, account)}
 
 
-          def lookup(event, api, region, rolling_back=False):
+          def lookup(event, api, region, rolling_back=False, deadline=None):
               """The ARNs and service roles of the named gateways that exist, for the stack to scope
               UpdateGateway and iam:PassRole to. An update covers the previous list too, so gateways
               being removed can still be detached. A gateway deleted since the last update (or any
@@ -2659,9 +2837,10 @@ Resources:
               old = ids(event.get("OldResourceProperties") or {}, region) if event["RequestType"] == "Update" else []
               wanted += [g for g in old if g not in wanted]
               gateways, roles = [], []
+              deadline = deadline or time.time() + 300
               for gid in wanted:
                   try:
-                      g = api.get(gid)
+                      g = with_retries(api.get, deadline, gid)
                   except RuntimeError as e:
                       if gone(e) and (gid in old or rolling_back):
                           continue  # deleted since: nothing to change on it
@@ -2675,19 +2854,24 @@ Resources:
               return {"GatewayArns": ",".join(gateways), "RoleArns": ",".join(roles) or _placeholders(event, region)["RoleArns"]}
 
 
+          def delete_skip(gid, error) -> bool:
+              """On stack delete, the gateways passed over: deleted, FAILED or never READY in time, or one
+              whose update is refused as invalid. Never a throttled one: that is retried, then fails."""
+              return gone(error) or isinstance(error, Stuck) or bool(re.search(r"HTTP (400|409)\b", str(error)))
+
+
           def handle(event, api, region, deadline):
               props = event.get("ResourceProperties") or {}
               kind = event["RequestType"]
               if props.get("Action") == "Lookup":
-                  return lookup(event, api, region, kind == "Update" and api.rolling_back(event.get("StackId")))
+                  return lookup(event, api, region, kind == "Update" and api.rolling_back(event.get("StackId")), deadline)
               arn, policy = props["InterceptorArn"], props.get("InvokePolicyArn")
               if kind == "Delete":
                   # Interceptors first, while every gateway can still call its interceptor; then the
                   # invoke policy, from every role it is on, so the policy itself can be deleted. A gateway
                   # deleted, FAILED or stuck is passed over, and named in the log.
                   warnings = []
-                  apply(api, ids(props, region), arn, False, deadline, None,
-                        skip=lambda gid, e: gone(e) or isinstance(e, Stuck) or "HTTP 4" in str(e), warnings=warnings)
+                  apply(api, ids(props, region), arn, False, deadline, None, skip=delete_skip, warnings=warnings)
                   if policy:
                       for role in api.policy_roles(policy):
                           api.detach_policy(role, policy)
@@ -2704,7 +2888,7 @@ Resources:
                   old_props = event.get("OldResourceProperties") or {}
                   old_arn, old_policy = old_props.get("InterceptorArn", arn), old_props.get("InvokePolicyArn")
                   old_ids = ids(old_props, region)
-                  keep = roles_of(api, new) if old_policy == policy else set()
+                  keep = roles_of(api, new, deadline) if old_policy == policy else set()
                   leaving = [gid for gid in old_ids if gid not in new or old_arn != arn]
                   apply(api, leaving, old_arn, False, deadline, old_policy, keep, skip=lambda gid, e: gone(e))
               changed = []
