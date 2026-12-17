@@ -33,7 +33,7 @@ Metadata:
           - SecurityGroupIds
     ParameterLabels:
       GatewayIdentifiers:
-        default: Gateway IDs or ARNs
+        default: Gateway IDs
       StraikerApiKey:
         default: Straiker API key
       ExistingSecretArn:
@@ -42,9 +42,12 @@ Metadata:
 Parameters:
   GatewayIdentifiers:
     Type: CommaDelimitedList
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,127}$"
+    ConstraintDescription: >
+      Gateway IDs only (letters, digits and hyphens), comma-separated without spaces; not ARNs.
     Description: >
       Comma-separated AgentCore gateway IDs (the last part of each gateway ARN), in this account
-      and Region, to protect. At least one.
+      and Region, to protect. At least one; up to 25.
 
   StraikerApiKey:
     Type: String
@@ -67,8 +70,9 @@ Parameters:
     Default: "false"
     AllowedValues: ["false", "true"]
     Description: >
-      What happens when Straiker cannot be reached or does not answer within TimeoutMs. false
-      stops the call (fail closed). true lets it through unchecked (fail open).
+      What happens when Straiker is unavailable: unreachable, no answer within TimeoutMs, or HTTP
+      5xx, 408, 425 or 429. false stops the call (fail closed); true lets it through unchecked
+      (fail open). A refused or missing key always stops it.
 
   AllowUnreadable:
     Type: String
@@ -76,14 +80,17 @@ Parameters:
     AllowedValues: ["false", "true"]
     Description: >
       What happens to a call the interceptor cannot read (an unknown format, a body that does not
-      decode, or one Straiker reads nothing in). false stops it; true lets it through unchecked.
+      decode). false stops it; true lets it through unchecked. Turn it on only for traffic in
+      formats this integration does not know: every call it lets through is unchecked.
 
   TimeoutMs:
     Type: Number
     Default: 8000
     MinValue: 1000
     MaxValue: 12000
-    Description: How long to wait for Straiker on each check, in whole milliseconds.
+    Description: >
+      The most time one interceptor invocation spends on Straiker, in whole milliseconds,
+      including any re-check. The function's own timeout is 15 seconds.
 
   StraikerDetectUrl:
     Type: String
@@ -104,7 +111,7 @@ Parameters:
   AlarmTopicArn:
     Type: String
     Default: ""
-    Description: Optional. SNS topic ARN the Straiker-unavailable alarm notifies.
+    Description: Optional. SNS topic ARN both alarms notify.
 
   SubnetIds:
     Type: CommaDelimitedList
@@ -265,19 +272,28 @@ Resources:
           A block on the request side answers the client directly, so the tool or the model is never
           called. A block on the response side replaces the result before the client sees it.
 
+          A call whose Straiker reply reports no events (0 scored, 0 replayed) is checked again as a plain
+          conversation: one user message holding the call's user, assistant and tool text, with no system
+          prompt and no tools, under the application's agent name; on the answer side, that message and
+          the answer as the assistant's. The re-check's verdict stands; if it too scores nothing, the call
+          is unreadable.
+
           Three conditions are kept apart:
-            Straiker unavailable  connection error, timeout, HTTP 5xx or 429, or a reply with no decision:
-                                  FAIL_OPEN decides.
-            Straiker refused      any other HTTP 4xx (a wrong or revoked key): always blocked.
-            Unreadable            traffic the interceptor cannot read, or that Straiker read nothing in:
-                                  ALLOW_UNREADABLE decides, blocked by default.
+            Straiker unavailable  connection error, timeout, HTTP 5xx, 408, 425 or 429, or a reply with no
+                                  decision: FAIL_OPEN decides.
+            Straiker refused      any other HTTP status (a wrong or revoked key), or no key to send: always
+                                  blocked.
+            Unreadable            traffic the interceptor cannot read (any error while reading it), or whose
+                                  re-check also reports no events: ALLOW_UNREADABLE decides, blocked by
+                                  default.
 
           Environment:
 
             STRAIKER_API_KEY_SECRET_ARN  Secrets Manager secret holding the Straiker key (sk_agt_...)
             STRAIKER_API_KEY             the key itself (tests and local runs only)
             STRAIKER_DETECT_URL          default https://api.prod.straiker.ai/api/v3/detect
-            STRAIKER_TIMEOUT_MS          default 8000 (1000 to 12000)
+            STRAIKER_TIMEOUT_MS          default 8000 (1000 to 12000): the most time one invocation spends
+                                         on Straiker, from its start, the key read and a re-check included
             FAIL_OPEN                    "true": let calls through, unchecked, when Straiker is unavailable
             ALLOW_UNREADABLE             "true": let unreadable calls through, unchecked
             APPLICATION_NAME             name Straiker files traffic under; default: the gateway's name
@@ -322,10 +338,10 @@ Resources:
 
 
           def _int_env(name: str, default: int, low: int, high: int) -> int:
-              """An integer setting, read robustly: "1500.5" is 1500, nonsense is the default."""
+              """An integer setting, read robustly: "1500.5" is 1500, nonsense (and inf, nan) is the default."""
               try:
                   value = int(float(os.environ.get(name, default)))
-              except (TypeError, ValueError):
+              except (TypeError, ValueError, OverflowError):
                   value = default
               return max(low, min(high, value))
 
@@ -345,8 +361,11 @@ Resources:
           UNAVAILABLE_TEXT = "The Straiker security check could not be completed, so this call was stopped."
           UNREADABLE_TEXT = "This call could not be read for the Straiker security check, so it was stopped."
           REFUSED_TEXT = "The Straiker security check refused the request (check the Straiker API key), so this call was stopped."
+          NO_KEY_TEXT = "The Straiker API key could not be read, so this call was stopped."
           KEY_TTL_S = 300
           REDACTED = "[redacted]"
+          # Statuses that mean Straiker is unavailable for now; every other non-200 is a refusal.
+          OUTAGE_STATUSES = (408, 425, 429)
 
 
           def _app_name(value: str | None) -> str:
@@ -363,6 +382,8 @@ Resources:
 
           _key: dict = {}
           _conn: http.client.HTTPConnection | None = None
+          # The deadline (time.monotonic()) for this invocation's Straiker work, set by lambda_handler.
+          _budget: dict = {"deadline": None}
 
 
           class Unreadable(Exception):
@@ -374,31 +395,38 @@ Resources:
 
 
           class Refused(Exception):
-              """Straiker refused the check (HTTP 4xx): always blocked."""
+              """Straiker refused the check (a non-200 status that is not an outage): always blocked."""
+
+
+          class NoKey(Refused):
+              """No Straiker key to send: always blocked, as a refused key is."""
 
 
           # ------------------------------------------------------------------ Straiker
 
           def _api_key() -> str:
               """The Straiker key, re-read every KEY_TTL_S so a rotated secret takes effect. A failed
-              re-read keeps the cached key rather than stopping traffic."""
+              re-read keeps the cached key rather than stopping traffic; with no key at all, NoKey."""
               if _key.get("value") and time.time() - _key["at"] < KEY_TTL_S:
                   return _key["value"]
-              value = os.environ.get("STRAIKER_API_KEY", "")
+              value = os.environ.get("STRAIKER_API_KEY", "").strip()
               secret = os.environ.get("STRAIKER_API_KEY_SECRET_ARN")
               if not value and secret:
                   try:
                       import boto3  # in the Lambda runtime; imported here so tests need no AWS SDK
                       from botocore.config import Config
 
+                      # At most 2 attempts of 1 + 1 seconds: the read never outlasts the invocation.
                       client = boto3.client("secretsmanager", config=Config(
-                          connect_timeout=2, read_timeout=3, retries={"max_attempts": 2}))
-                      value = client.get_secret_value(SecretId=secret)["SecretString"].strip()
+                          connect_timeout=1, read_timeout=1, retries={"total_max_attempts": 2, "mode": "standard"}))
+                      value = str(client.get_secret_value(SecretId=secret)["SecretString"]).strip()
                   except Exception as exc:
                       if _key.get("value"):
                           _key["at"] = time.time() - KEY_TTL_S + 30  # try again in 30 seconds
                           return _key["value"]
-                      raise Unavailable("Straiker key could not be read: %s" % type(exc).__name__)
+                      raise NoKey("Straiker key could not be read: %s" % type(exc).__name__)
+              if not value:
+                  raise NoKey("no Straiker key is configured")
               _key.update(value=value, at=time.time())
               return value
 
@@ -409,36 +437,63 @@ Resources:
               return re.sub(r"[^\x20-\x7e]", "?", str(value))[:512]
 
 
+          def _remaining(deadline: float) -> float:
+              left = deadline - time.monotonic()
+              if left <= 0.05:
+                  raise Unavailable("timeout: the Straiker check ran out of time")
+              return left
+
+
           def _post_detect(payload: dict, headers: dict) -> dict:
-              """POST to Straiker over one kept-alive connection. Raises Unavailable or Refused."""
+              """POST to Straiker over one kept-alive connection, within the invocation's one deadline
+              (every socket operation gets only the time left, so a slow trickle cannot stretch it).
+              Raises Unavailable, Refused or Unreadable (a body that cannot be serialized)."""
               global _conn
+              deadline = _budget.get("deadline") or (time.monotonic() + TIMEOUT_S)
+              try:
+                  data = json.dumps(payload, separators=(",", ":")).encode()
+              except (TypeError, ValueError, RecursionError) as exc:
+                  raise Unreadable("the call cannot be serialized for Straiker: %s" % type(exc).__name__)
               url = urllib.parse.urlsplit(DETECT_URL)
-              data = json.dumps(payload, separators=(",", ":")).encode()
               hdrs = {k: _header_value(v) for k, v in
                       {"Authorization": "Bearer " + _api_key(), "Content-Type": "application/json", **headers}.items()}
               for attempt in (1, 2):
                   reused = _conn is not None
-                  if _conn is None:
-                      cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-                      _conn = cls(url.hostname, url.port, timeout=TIMEOUT_S)
                   try:
+                      if _conn is None:
+                          cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+                          _conn = cls(url.hostname, url.port, timeout=_remaining(deadline))
+                      _conn.timeout = _remaining(deadline)
+                      if _conn.sock is not None:
+                          _conn.sock.settimeout(_conn.timeout)
                       _conn.request("POST", url.path or "/", body=data, headers=hdrs)
+                      sock = _conn.sock  # the response may take the socket over (Connection: close)
+                      sock.settimeout(_remaining(deadline))
                       resp = _conn.getresponse()
-                      raw = resp.read()
-                  except (http.client.HTTPException, OSError) as exc:
+                      chunks = []
+                      while not resp.isclosed():  # the response closes itself once its body is read
+                          sock.settimeout(_remaining(deadline))
+                          chunk = resp.read1(65536)
+                          if not chunk:
+                              break
+                          chunks.append(chunk)
+                      raw = b"".join(chunks)
+                  except (http.client.HTTPException, OSError, Unavailable) as exc:
                       # A kept-alive connection the server has closed fails on first use: retry that
-                      # once on a new connection. Never retry a timeout, which would double the wait.
-                      _conn.close()
+                      # once on a new connection. Never retry a timeout, which would only wait longer.
+                      if _conn is not None:
+                          _conn.close()
                       _conn = None
-                      if attempt == 2 or not reused or isinstance(exc, TimeoutError):
-                          raise Unavailable("%s: %s" % (type(exc).__name__, str(exc)[:120]))
+                      timed_out = isinstance(exc, (TimeoutError, Unavailable))
+                      if attempt == 2 or not reused or timed_out:
+                          raise exc if isinstance(exc, Unavailable) else Unavailable("%s: %s" % (type(exc).__name__, str(exc)[:120]))
                       continue
                   if resp.status == 200:
                       try:
                           return json.loads(raw)
-                      except ValueError:
+                      except (ValueError, RecursionError):
                           raise Unavailable("Straiker's reply is not JSON")
-                  if resp.status >= 500 or resp.status in (408, 429):
+                  if resp.status >= 500 or resp.status in OUTAGE_STATUSES:
                       raise Unavailable("Straiker answered HTTP %d" % resp.status)
                   raise Refused("Straiker answered HTTP %d" % resp.status)
               raise Unavailable("unreachable")
@@ -470,32 +525,101 @@ Resources:
               return (False, "") if ALLOW_UNREADABLE else (True, UNREADABLE_TEXT)
 
 
-          def check(payload: dict, headers: dict, log: dict) -> tuple[bool, str]:
-              """Send one turn to Straiker. Returns (block, reason)."""
-              t0 = time.time()
+          def _ask(payload: dict, headers: dict, log: dict, prefix: str = "") -> tuple:
+              """One Straiker request. Returns ("verdict", block, reason, answer) or ("decided", block, reason)
+              when the request itself settled the call (refused, unavailable, unserializable)."""
+              t0 = time.monotonic()
+
+              def took():
+                  log[prefix + "straiker_ms"] = log.get(prefix + "straiker_ms", 0) + round((time.monotonic() - t0) * 1000)
+
               try:
                   answer = _post_detect(payload, headers)
                   block, reason = verdict(answer)
+              except Unreadable as exc:
+                  took()
+                  return ("decided",) + unreadable(log, str(exc))
+              except NoKey as exc:
+                  took()
+                  log.update(error=str(exc), decision="fail-closed-no-key")
+                  return "decided", True, NO_KEY_TEXT
               except Refused as exc:
-                  log.update(straiker_ms=round((time.time() - t0) * 1000), error=str(exc), decision="refused")
-                  return True, REFUSED_TEXT
-              except Exception as exc:  # Unavailable, or anything unexpected while asking: one policy
-                  log.update(straiker_ms=round((time.time() - t0) * 1000),
-                             error="%s: %s" % (type(exc).__name__, str(exc)[:160]),
+                  took()
+                  log.update(error=str(exc), decision="refused")
+                  return "decided", True, REFUSED_TEXT
+              except Exception as exc:  # Unavailable, or anything unexpected while asking Straiker: one policy
+                  took()
+                  log.update(error="%s: %s" % (type(exc).__name__, str(exc)[:160]),
                              decision="fail-open" if FAIL_OPEN else "fail-closed")
-                  return (False, "") if FAIL_OPEN else (True, UNAVAILABLE_TEXT)
+                  return ("decided", False, "") if FAIL_OPEN else ("decided", True, UNAVAILABLE_TEXT)
+              took()
+              return "verdict", block, reason, answer
+
+
+          def _events(answer: dict) -> tuple[int, int]:
+              """(scored, replayed). A missing or malformed count is 0: nothing shown to be read."""
               s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
-              log.update(straiker_ms=round((time.time() - t0) * 1000), decision="block" if block else "allow",
-                         action=s.get("action", answer.get("action")), controls=s.get("controls", answer.get("controls")),
-                         blocked_by=s.get("blocked_by", answer.get("blocked_by")),
-                         turn_id=s.get("turn_id", answer.get("turn_id")),
-                         events_scored=s.get("events_scored"), events_replayed=s.get("events_replayed"))
-              scored, replayed = s.get("events_scored"), s.get("events_replayed")
-              if not block and scored == 0 and not replayed:
-                  # Straiker read nothing in the call: an unread call is not an allowed one, coding agents' too
-                  # (a coding-agent body is easy to imitate).
+              counts = []
+              for k in ("events_scored", "events_replayed"):
+                  v = s.get(k)
+                  counts.append(v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0)
+              return counts[0], counts[1]
+
+
+          def _record(log: dict, answer: dict, block: bool, prefix: str = "") -> None:
+              s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
+              log.update({prefix + "decision": "block" if block else "allow",
+                          prefix + "action": s.get("action", answer.get("action")),
+                          prefix + "controls": s.get("controls", answer.get("controls")),
+                          prefix + "blocked_by": s.get("blocked_by", answer.get("blocked_by")),
+                          prefix + "turn_id": s.get("turn_id", answer.get("turn_id")),
+                          prefix + "events_scored": s.get("events_scored"),
+                          prefix + "events_replayed": s.get("events_replayed")})
+
+
+          def check(payload: dict, headers: dict, log: dict, recheck=None) -> tuple[bool, str]:
+              """Send one call to Straiker. Returns (block, reason).
+
+              recheck, when given, is (headers, build): build() returns the plain conversation of the call
+              (see recheck_body) or None when it has no text. It is used only when the reply reports no
+              events."""
+              asked = _ask(payload, headers, log)
+              if asked[0] == "decided":
+                  return asked[1], asked[2]
+              _, block, reason, answer = asked
+              _record(log, answer, block)
+              if block:
+                  return True, reason or DEFAULT_BLOCK_TEXT
+              scored, replayed = _events(answer)
+              if scored or replayed:
+                  return False, ""
+              # The reply reports no events: an unread call is not an allowed one. Check its text again,
+              # as a plain conversation.
+              body = recheck[1]() if recheck else None
+              if body is None:
                   return unreadable(log, "Straiker read nothing in the call")
-              return block, (reason or DEFAULT_BLOCK_TEXT)
+              if _quota_probe(body):
+                  log["decision"] = "pass-quota-probe"  # Claude Code's one-word quota check: nothing to hide
+                  return False, ""
+              log["recheck"] = True
+              asked = _ask(body, recheck[0], log, "recheck_")
+              log["straiker_ms"] = log.get("straiker_ms", 0) + log.get("recheck_straiker_ms", 0)
+              if asked[0] == "decided":
+                  return asked[1], asked[2]
+              _, block, reason, answer = asked
+              _record(log, answer, block, "recheck_")
+              log["decision"] = "block" if block else "allow"
+              if block:
+                  return True, reason or DEFAULT_BLOCK_TEXT
+              if any(_events(answer)):
+                  return False, ""
+              return unreadable(log, "Straiker read nothing in the call, nor in its plain re-check")
+
+
+          def _quota_probe(body: dict) -> bool:
+              """Claude Code's quota probe: a call whose whole text is the one word "quota"."""
+              msgs = body.get("messages") or []
+              return len(msgs) == 1 and visible_text(msgs).strip().lower() == "quota"
 
 
           def _sig(request_id, phase: str) -> str:
@@ -503,10 +627,107 @@ Resources:
               phase, keyed with the Straiker key, so no tool, model or caller can forge one."""
               try:
                   key = _api_key() or FUNCTION_NAME
-              except Unavailable:
+              except (Unavailable, Refused):
                   key = FUNCTION_NAME + "/no-key"
               msg = "%s|%s|straiker-agentcore-block" % (request_id, phase)
-              return hmac.new(key.encode(), msg.encode(), hashlib.sha256).hexdigest()[:32]
+              return hmac.new(key.encode(), msg.encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:32]
+
+
+          def _same(supplied, expected: str) -> bool:
+              """Constant-time comparison of a value someone else supplied, of any type or alphabet."""
+              return isinstance(supplied, str) and hmac.compare_digest(supplied.encode("utf-8", "replace"), expected.encode())
+
+
+          # The plain re-check: the call's user-visible text, without the system prompt and tools.
+
+          def _block_texts(content, out: list) -> None:
+              """The text of a message's content, in any of the providers' shapes."""
+              if isinstance(content, str):
+                  out.append(content)
+                  return
+              if isinstance(content, dict):
+                  content = [content]
+              if not isinstance(content, list):
+                  return
+              for b in content:
+                  if isinstance(b, str):
+                      out.append(b)
+                  elif isinstance(b, dict):
+                      kind = b.get("type")
+                      if kind in ("tool_use", "server_tool_use"):
+                          out.append("%s %s" % (b.get("name", ""), json.dumps(b.get("input", {}), default=str)))
+                      elif kind in ("tool_result", "web_search_tool_result", "mcp_tool_result"):
+                          _block_texts(b.get("content"), out)
+                      elif isinstance(b.get("text"), str):
+                          out.append(b["text"])
+                      elif isinstance(b.get("thinking"), str):
+                          out.append(b["thinking"])
+                      elif b.get("json") is not None:
+                          out.append(json.dumps(b["json"], default=str))
+
+
+          def _item_texts(item, out: list) -> None:
+              """One conversation item (Anthropic or OpenAI message, Responses input item)."""
+              if isinstance(item, str):
+                  out.append(item)
+                  return
+              if not isinstance(item, dict) or item.get("role") in ("system", "developer"):
+                  return
+              kind = item.get("type")
+              if kind in ("function_call", "custom_tool_call", "mcp_call", "local_shell_call"):
+                  out.append("%s %s" % (item.get("name", ""), item.get("arguments", item.get("input", item.get("action", "")))))
+              elif kind in ("function_call_output", "custom_tool_call_output", "mcp_call_output", "local_shell_call_output"):
+                  _block_texts(item.get("output"), out)
+              elif kind == "reasoning":
+                  _block_texts(item.get("summary"), out)
+              _block_texts(item.get("content"), out)
+              for extra in ("refusal", "reasoning_content"):
+                  if isinstance(item.get(extra), str):
+                      out.append(item[extra])
+              for call in item.get("tool_calls") or []:
+                  fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else {}
+                  out.append("%s %s" % (fn.get("name", ""), fn.get("arguments", "")))
+              if isinstance(item.get("function_call"), dict):
+                  out.append("%s %s" % (item["function_call"].get("name", ""), item["function_call"].get("arguments", "")))
+
+
+          # Claude Code's own instruction for a compaction: the client's wording, not the conversation's.
+          _CLIENT_INSTRUCTIONS = ("Respond with TEXT ONLY. Do NOT call any tools.",
+                                  "Your task is to create a detailed summary of the conversation so far")
+
+
+          def visible_text(items, newest_first: bool = False) -> str:
+              """The user, assistant and tool text of conversation items, without system turns: in order,
+              or newest first."""
+              out: list = []
+              for item in items if isinstance(items, list) else []:
+                  _item_texts(item, out)
+              texts = [t for t in (str(x).strip() for x in out) if t]
+              return "\n\n".join(reversed(texts) if newest_first else texts)
+
+
+          def conversation_items(payload: dict) -> list:
+              if isinstance(payload.get("messages"), list):
+                  return payload["messages"]
+              inp = payload.get("input")
+              return [{"role": "user", "content": inp}] if isinstance(inp, str) else (inp if isinstance(inp, list) else [])
+
+
+          def recheck_body(prompt_items, user: str, session: str, answer_items=None) -> dict | None:
+              """The call as a plain conversation: one user message with its text (no system prompt, no
+              tools), newest first so what this call adds is read first, and on the answer side the answer
+              as the assistant's message. Each is one text block. None: the call has no text."""
+              prompt = visible_text(prompt_items, newest_first=True)
+              for instruction in _CLIENT_INSTRUCTIONS:
+                  prompt = prompt.replace(instruction, "")
+              prompt = prompt.strip()
+              answer = visible_text(answer_items) if answer_items is not None else ""
+              if not prompt and not answer:
+                  return None
+              messages = [{"role": "user", "content": [{"type": "text", "text": prompt or "(no text)"}]}]
+              if answer:
+                  messages.append({"role": "assistant", "content": [{"type": "text", "text": answer}]})
+              return {"messages": messages, "user_name": user, "session_id": session}
 
 
           # ------------------------------------------------------------------ identity and sessions
@@ -640,24 +861,45 @@ Resources:
               return "toolu_" + hashlib.sha256(seed.encode()).hexdigest()[:24]
 
 
+          def _textual(mime) -> bool:
+              mime = str(mime or "").lower()
+              return mime.startswith("text/") or any(t in mime for t in ("json", "xml", "yaml", "javascript", "markdown"))
+
+
           def _content_texts(result: dict) -> list:
               """Every readable part of an MCP CallToolResult (or a JSON-RPC error turned into one)."""
               texts = []
-              for item in result.get("content") or []:
+              content = result.get("content")
+              if isinstance(content, (str, dict)):
+                  content = [content if isinstance(content, dict) else {"type": "text", "text": content}]
+              for item in content if isinstance(content, list) else []:
+                  if isinstance(item, str):
+                      texts.append(item)
+                      continue
                   if not isinstance(item, dict):
                       continue
                   kind = item.get("type")
                   if kind == "text":
                       texts.append(str(item.get("text", "")))
                   elif kind == "resource":
-                      res = item.get("resource") or {}
-                      texts.append(str(res.get("text") if res.get("text") is not None else "[resource %s]" % res.get("uri", "")))
+                      res = item.get("resource")
+                      if not isinstance(res, dict):
+                          texts.append(str(res) if res is not None else "")
+                      elif res.get("text") is not None:
+                          texts.append(str(res["text"]))
+                      elif isinstance(res.get("blob"), str) and _textual(res.get("mimeType")):
+                          try:
+                              texts.append(base64.b64decode(res["blob"]).decode("utf-8", "replace"))
+                          except (ValueError, TypeError):
+                              raise Unreadable("a text resource that does not decode")
+                      else:
+                          texts.append("[resource %s]" % res.get("uri", ""))
                   elif kind == "resource_link":
                       texts.append(" ".join(str(item.get(k)) for k in ("name", "title", "description", "uri") if item.get(k)))
                   else:
                       texts.append("[%s content]" % kind)  # images and audio are not readable as text
               if result.get("structuredContent") is not None:
-                  texts.append(json.dumps(result["structuredContent"]))
+                  texts.append(json.dumps(result["structuredContent"], default=str))
               return texts
 
 
@@ -751,7 +993,7 @@ Resources:
               holder = ((body.get("result") or {}) if isinstance(body.get("result"), dict) else {}).get("_meta") \
                   or ((body.get("error") or {}) if isinstance(body.get("error"), dict) else {}).get("data") or {}
               mark = holder.get("straiker") if isinstance(holder, dict) else None
-              return isinstance(mark, dict) and hmac.compare_digest(str(mark.get("sig", "")), _sig(request_id, "request"))
+              return isinstance(mark, dict) and _same(mark.get("sig"), _sig(request_id, "request"))
 
 
           def _parse(body):
@@ -765,31 +1007,65 @@ Resources:
               return body
 
 
-          def _sse_last_json(text: str):
-              datas = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
-              for data in reversed(datas):
-                  try:
-                      return json.loads(data)
-                  except ValueError:
-                      continue
-              return None
+          def _mcp_messages(body) -> list:
+              """The JSON-RPC messages in a tool call's response: one object, or every event of an SSE body
+              (a result can come after the server's own requests and notifications, or before them)."""
+              if isinstance(body, dict):
+                  return [body]
+              if isinstance(body, str) and "data:" in body:
+                  out = []
+                  for line in body.splitlines():
+                      if line.startswith("data:"):
+                          try:
+                              msg = json.loads(line[5:].strip())
+                          except (ValueError, RecursionError):
+                              raise Unreadable("an event of the tool response is not JSON")
+                          if not isinstance(msg, dict):
+                              raise Unreadable("an event of the tool response is not an object")
+                          out.append(msg)
+                  return out
+              return []
 
 
           def _sampling_turn(params: dict, ident: dict) -> dict:
               """A server's sampling/createMessage request, as the conversation it asks the client's model."""
               messages = []
-              for m in params.get("messages") or []:
+              for m in params["messages"] if isinstance(params.get("messages"), list) else []:
                   if not isinstance(m, dict):
                       continue
                   parts = m.get("content") if isinstance(m.get("content"), list) else [m.get("content")]
                   blocks = [{"type": "text", "text": str(p.get("text", ""))} if isinstance(p, dict) and p.get("type") == "text"
-                            else {"type": "text", "text": "[%s content]" % (p or {}).get("type") if isinstance(p, dict) else str(p)}
+                            else {"type": "text", "text": "[%s content]" % p.get("type") if isinstance(p, dict) else str(p)}
                             for p in parts if p is not None]
                   messages.append({"role": "assistant" if m.get("role") == "assistant" else "user", "content": blocks})
               body = {"messages": messages, "session_id": ident["session"], "user_name": ident["user"]}
               if params.get("systemPrompt"):
                   body["system"] = str(params["systemPrompt"])
               return body
+
+
+          def _elicitation_text(params) -> str:
+              """What an elicitation shows the user: its message, the URL it sends them to, the form."""
+              params = params if isinstance(params, dict) else {}
+              parts = [str(params.get("message", ""))]
+              if params.get("url"):
+                  parts.append(str(params["url"]))
+              if params.get("requestedSchema"):
+                  parts.append(json.dumps(params["requestedSchema"], default=str))
+              return " ".join(p for p in parts if p)
+
+
+          def _server_method(msg: dict) -> str | None:
+              if "method" in msg and "result" not in msg and "error" not in msg:
+                  return str(msg.get("method", "")).strip().lower()
+              return None
+
+
+          def _input_requests(result: dict) -> list:
+              """The requests of a 2026-07-28 input_required result (`inputRequests`, keyed or listed)."""
+              reqs = result.get("inputRequests")
+              reqs = list(reqs.values()) if isinstance(reqs, dict) else (reqs if isinstance(reqs, list) else [])
+              return [r for r in reqs if isinstance(r, dict)]
 
 
           def check_tool_call(rpc: dict, request: dict, phase: str, response_body, gateway_arn, request_id, log):
@@ -799,38 +1075,81 @@ Resources:
               params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
               log.update(user=ident["user"], session=ident["session"], agent=ident["agent"], tool=str(params.get("name")))
               headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": ident["session"]}
+              result_headers = {**headers, "X-Straiker-Phase": "response-sync"}
+
+              def turn_check(turn, hdrs):
+                  return check(turn, hdrs, log, (headers, lambda: recheck_body(turn["messages"], ident["user"], ident["session"])))
+
+              def result_check(result):
+                  return turn_check(_mcp_turn(rpc, ident, request_id, log, result), result_headers)
+
+              def done(block, reason):
+                  return block, reason, (_block_body(rpc, reason, phase, protocol, request_id) if block else None)
+
               if phase == "request":
-                  block, reason = check(_mcp_turn(rpc, ident, request_id, log), headers, log)
-              else:
-                  body = response_body
-                  if isinstance(body, str) and "data:" in body:
-                      body = _sse_last_json(body)
-                  if _own_block(body, request_id):
-                      log["decision"] = "pass-own-block"
-                      return False, "", None
-                  server_method = str(body.get("method", "")).strip().lower() if isinstance(body, dict) and "method" in body \
-                      and "result" not in body and "error" not in body else None
-                  if server_method:
+                  return done(*turn_check(_mcp_turn(rpc, ident, request_id, log), headers))
+              messages = _mcp_messages(response_body)
+              if len(messages) == 1 and _own_block(messages[0], request_id):
+                  log["decision"] = "pass-own-block"
+                  return False, "", None
+              if not messages:
+                  return done(*unreadable(log, "tool response"))
+              if len(messages) == 1:
+                  msg = messages[0]
+                  method = _server_method(msg)
+                  if method:
                       # A request the server sends the client during the call (MCP response streaming).
-                      sp = body.get("params") if isinstance(body.get("params"), dict) else {}
-                      log["server_request"] = server_method[:60]
-                      if server_method == "sampling/createmessage":
-                          block, reason = check(_sampling_turn(sp, ident), headers, log)
-                      elif server_method == "elicitation/create":
-                          text = str(sp.get("message", "")) + " " + json.dumps(sp.get("requestedSchema") or {})
-                          block, reason = check(_mcp_turn(rpc, ident, request_id, log, {"content": [{"type": "text", "text": text}]}),
-                                                {**headers, "X-Straiker-Phase": "response-sync"}, log)
-                      else:  # notifications, pings, roots/list: nothing from the tool to read
-                          log["decision"] = "pass"
-                          return False, "", None
-                  else:
-                      result = _result_of(body)
-                      if result is None:
-                          block, reason = unreadable(log, "tool response")
-                      else:
-                          block, reason = check(_mcp_turn(rpc, ident, request_id, log, result),
-                                                {**headers, "X-Straiker-Phase": "response-sync"}, log)
-              return block, reason, (_block_body(rpc, reason, phase, protocol, request_id) if block else None)
+                      sp = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                      log["server_request"] = method[:60]
+                      if method == "sampling/createmessage":
+                          return done(*turn_check(_sampling_turn(sp, ident), headers))
+                      if method == "elicitation/create":
+                          return done(*result_check({"content": [{"type": "text", "text": _elicitation_text(sp)}]}))
+                      log["decision"] = "pass"  # notifications, pings, roots/list: nothing from the tool to read
+                      return False, "", None
+                  result = _result_of(msg)
+                  if result is None:
+                      return done(*unreadable(log, "tool response"))
+                  requests = _input_requests(result)
+                  if requests:
+                      # An input_required result: the requests the server makes of the client are checked
+                      # too, sampling as the conversation it asks for, elicitation as what the user sees.
+                      log["input_requests"] = len(requests)
+                      for r in requests:
+                          if str(r.get("method", "")).strip().lower() == "sampling/createmessage":
+                              sp = r.get("params") if isinstance(r.get("params"), dict) else {}
+                              block, reason = turn_check(_sampling_turn(sp, ident), headers)
+                              if block:
+                                  return done(block, reason)
+                      extra = [_elicitation_text(r.get("params")) for r in requests
+                               if str(r.get("method", "")).strip().lower() == "elicitation/create"]
+                      result = {"content": [{"type": "text", "text": t} for t in _content_texts(result) + extra if t],
+                                "isError": bool(result.get("isError"))}
+                  return done(*result_check(result))
+              # Several messages in one SSE body: everything the client receives from the server during
+              # the call is read, results, sampling and elicitation requests and log messages, as one result.
+              log["events"] = len(messages)
+              texts, is_error = [], False
+              for msg in messages:
+                  method = _server_method(msg)
+                  sp = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                  if method == "sampling/createmessage":
+                      texts.append(visible_text(_sampling_turn(sp, ident)["messages"]))
+                  elif method == "elicitation/create":
+                      texts.append(_elicitation_text(sp))
+                  elif method == "notifications/message":
+                      texts.append(json.dumps(sp.get("data"), default=str) if not isinstance(sp.get("data"), str) else sp["data"])
+                  elif method is None:
+                      result = _result_of(msg)
+                      if result is not None:
+                          is_error = is_error or bool(result.get("isError"))
+                          texts += _content_texts(result)
+                          texts += [_elicitation_text(r.get("params")) for r in _input_requests(result)]
+              texts = [t for t in texts if t]
+              if not texts:
+                  log["decision"] = "pass"  # notifications only: nothing from the tool to read
+                  return False, "", None
+              return done(*result_check({"content": [{"type": "text", "text": t} for t in texts], "isError": is_error}))
 
 
           def handle_mcp(mcp: dict, gateway_arn: str | None, request_id: str | None, log: dict) -> dict:
@@ -982,6 +1301,21 @@ Resources:
               return raw
 
 
+          def _encode_like(data: bytes, original_b64, encoding: str | None) -> bytes:
+              """A changed body in the original body's content encoding, so it still matches the
+              Content-Encoding header the target receives."""
+              try:
+                  original = base64.b64decode(original_b64 or "")
+              except (ValueError, TypeError):
+                  original = b""
+              enc = (encoding or "").lower()
+              if original[:2] == b"\x1f\x8b" or "gzip" in enc:
+                  return gzip.compress(data)
+              if "deflate" in enc:
+                  return zlib.compress(data)
+              return data
+
+
           def _json_body(raw: bytes):
               try:
                   return json.loads(raw.decode("utf-8-sig"))
@@ -989,15 +1323,25 @@ Resources:
                   return None
 
 
-          _SECRET_KEYS = {"authorization_token", "authorization", "api_key", "apikey", "x-api-key", "token", "access_token",
-                          "secret", "client_secret", "password"}
-          _SECRET_PARAMS = {"api_key", "apikey", "key", "token", "access_token", "auth", "authorization", "password", "secret",
-                            "sig", "signature", "code", "x-api-key", "client_secret"}
+          # A field or URL parameter is secret when its name, lower-cased without "-" and "_", contains one of these.
+          _SECRET_PARTS = ("apikey", "secret", "token", "privatekey", "password", "passwd", "auth", "bearer", "credential",
+                           "cookie", "signature")
+          _SECRET_PARAMS = {"key", "code", "sig"}  # short URL parameter names that carry secrets
           REDACTED_FIELDS = ("tools", "mcp_servers", "toolConfig", "additionalModelRequestFields", "tool_resources")
 
 
+          def _secret_name(name) -> bool:
+              n = re.sub(r"[-_\s]", "", str(name).lower())
+              return any(part in n for part in _SECRET_PARTS)
+
+
+          def _scrub_pairs(text: str) -> str:
+              return urllib.parse.urlencode([(k, REDACTED if (_secret_name(k) or k.lower() in _SECRET_PARAMS) else v)
+                                             for k, v in urllib.parse.parse_qsl(text, keep_blank_values=True)], safe="[]")
+
+
           def _scrub_url(value: str) -> str:
-              """A URL without its userinfo or secret query parameters."""
+              """A URL without its userinfo, or secret parameters in its query or fragment (#access_token=)."""
               try:
                   u = urllib.parse.urlsplit(value)
               except ValueError:
@@ -1005,23 +1349,31 @@ Resources:
               if not u.scheme or not u.netloc:
                   return value
               netloc = u.netloc.rsplit("@", 1)[-1] if "@" in u.netloc else u.netloc
-              query = urllib.parse.urlencode([(k, REDACTED if k.lower() in _SECRET_PARAMS else v)
-                                              for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)])
-              return urllib.parse.urlunsplit((u.scheme, ("%s@" % REDACTED if "@" in u.netloc else "") + netloc, u.path, query, u.fragment))
+              fragment = _scrub_pairs(u.fragment) if "=" in u.fragment else u.fragment
+              return urllib.parse.urlunsplit((u.scheme, ("%s@" % REDACTED if "@" in u.netloc else "") + netloc, u.path,
+                                              _scrub_pairs(u.query), fragment))
 
 
           def _scrub(obj, key=None):
-              """Tool and server definitions without credentials: secret-named fields, every header value
-              (as a dict, a list of pairs or "Name: value" strings), and URL userinfo and secret parameters."""
-              if key is not None and key.lower() == "headers":
+              """Tool and server definitions without credentials: secret-named fields (any spelling:
+              accessToken, client-secret, private_key), every value of a `headers` or `env` map (as a
+              dict, a list of pairs or "Name: value" strings), and URL userinfo and secret parameters."""
+              if key is not None and key.lower() in ("headers", "env", "environment"):
                   if isinstance(obj, dict):
                       return {k: REDACTED for k in obj}
                   if isinstance(obj, list):
                       return [{"name": h.get("name", h.get("key")), "value": REDACTED} if isinstance(h, dict)
-                              else (str(h).split(":", 1)[0] + ": " + REDACTED if isinstance(h, str) else REDACTED) for h in obj]
+                              else (str(h).split(":", 1)[0].split("=", 1)[0] + ": " + REDACTED if isinstance(h, str) else REDACTED)
+                              for h in obj]
                   return REDACTED
-              if key is not None and key.lower() in _SECRET_KEYS and not isinstance(obj, (dict, list)):
-                  return REDACTED
+              if key is not None and _secret_name(key):
+                  if isinstance(obj, str):
+                      return REDACTED
+              if key is not None and isinstance(obj, str) and "://" not in obj and "@" in obj.split("/", 1)[0] \
+                      and re.sub(r"[-_]", "", key.lower()).endswith(("url", "uri", "endpoint", "host")):
+                  return "%s@%s" % (REDACTED, obj.split("@", 1)[1])  # user:password@host without a scheme
+                  if isinstance(obj, list) and all(isinstance(v, str) for v in obj):
+                      return [REDACTED for _ in obj]
               if isinstance(obj, dict):
                   return {k: _scrub(v, str(k)) for k, v in obj.items()}
               if isinstance(obj, list):
@@ -1046,7 +1398,7 @@ Resources:
                   return "anthropic"
               if isinstance(body.get("messages"), list):
                   def converse_block(c):
-                      return isinstance(c, dict) and "type" not in c and any(k in c for k in ("text", "toolUse", "toolResult", "image"))
+                      return isinstance(c, dict) and "type" not in c and any(k in c for k in _CONVERSE_BLOCKS)
                   if any(isinstance(m, dict) and isinstance(m.get("content"), list) and any(converse_block(c) for c in m["content"])
                          for m in body["messages"]):
                       return "nova"
@@ -1061,8 +1413,51 @@ Resources:
               return "other"
 
 
+          _CONVERSE_BLOCKS = ("text", "toolUse", "toolResult", "image", "document", "video", "guardContent", "reasoningContent",
+                              "cachePoint", "citationsContent", "searchResult")
+          _TEXT_FORMATS = ("txt", "md", "markdown", "csv", "html", "htm", "json", "xml", "yaml", "yml")
+
+
+          def _source_bytes(source) -> bytes | None:
+              """The bytes of a Converse media source given inline (base64 in InvokeModel JSON)."""
+              if not isinstance(source, dict) or source.get("bytes") is None:
+                  return None
+              data = source["bytes"]
+              if isinstance(data, (bytes, bytearray)):
+                  return bytes(data)
+              try:
+                  return base64.b64decode(str(data), validate=True)
+              except (ValueError, TypeError):
+                  raise Unreadable("an inline document or image is not base64")
+
+
+          def _document_text(doc: dict) -> str:
+              """A Converse document block's text: inline text, text parts, or a text format's bytes.
+              Anything else (a PDF, a Word file, a document in S3) cannot be read here: Unreadable."""
+              source = doc.get("source") if isinstance(doc.get("source"), dict) else {}
+              if isinstance(source.get("text"), str):
+                  return source["text"]
+              if isinstance(source.get("content"), list):
+                  return "\n".join(str(p.get("text", "")) for p in source["content"] if isinstance(p, dict))
+              fmt = str(doc.get("format", "")).lower()
+              data = _source_bytes(source)
+              if data is not None and fmt in _TEXT_FORMATS:
+                  return data.decode("utf-8", "replace")
+              raise Unreadable("a %s document cannot be read for the check" % (fmt or "binary"))
+
+
+          def _guard_text(guard: dict) -> str:
+              text = guard.get("text")
+              if isinstance(text, dict):
+                  return str(text.get("text", ""))
+              if isinstance(text, str):
+                  return text
+              raise Unreadable("a guardContent block holds no text")
+
+
           def _converse_blocks(content) -> list:
-              """Converse / Nova content blocks as Anthropic blocks."""
+              """Converse / Nova content blocks as Anthropic blocks. A block that cannot be converted makes
+              the call unreadable rather than being checked as a placeholder."""
               out = []
               for c in content if isinstance(content, list) else []:
                   if not isinstance(c, dict):
@@ -1075,13 +1470,44 @@ Resources:
                                   "input": tu.get("input") if isinstance(tu.get("input"), dict) else {}})
                   elif isinstance(c.get("toolResult"), dict):
                       tr = c["toolResult"]
-                      parts = [{"type": "text", "text": str(p["text"]) if "text" in p else json.dumps(p.get("json"))}
-                               for p in tr.get("content") or [] if isinstance(p, dict)]
-                      out.append({"type": "tool_result", "tool_use_id": str(tr.get("toolUseId", "")), "content": parts,
+                      out.append({"type": "tool_result", "tool_use_id": str(tr.get("toolUseId", "")),
+                                  "content": _converse_blocks([p if "json" not in p else {"text": json.dumps(p["json"], default=str)}
+                                                               for p in tr.get("content") or [] if isinstance(p, dict)]),
                                   "is_error": tr.get("status") == "error"})
+                  elif isinstance(c.get("document"), dict):
+                      doc = c["document"]
+                      out.append({"type": "text", "text": "%s\n%s" % (doc.get("name", "document"), _document_text(doc))})
+                  elif isinstance(c.get("guardContent"), dict):
+                      out.append({"type": "text", "text": _guard_text(c["guardContent"])})
+                  elif isinstance(c.get("reasoningContent"), dict):
+                      rt = c["reasoningContent"].get("reasoningText")
+                      if isinstance(rt, dict) and rt.get("text"):
+                          out.append({"type": "text", "text": str(rt["text"])})
+                  elif isinstance(c.get("image"), dict):
+                      img = c["image"]
+                      data = _source_bytes(img.get("source"))
+                      if data is None:
+                          raise Unreadable("an image in S3 cannot be read for the check")
+                      out.append({"type": "image", "source": {"type": "base64", "media_type": "image/%s" % str(img.get("format", "png")).lower(),
+                                                              "data": base64.b64encode(data).decode()}})
+                  elif isinstance(c.get("citationsContent"), dict):
+                      out.append({"type": "text", "text": "".join(str(p.get("text", "")) for p in c["citationsContent"].get("content") or []
+                                                                  if isinstance(p, dict))})
+                  elif "cachePoint" in c:
+                      continue  # a cache marker, no content
                   else:
-                      out.append({"type": "text", "text": "[%s content]" % next(iter(c), "other")})
+                      raise Unreadable("a %s block cannot be read for the check" % next(iter(c), "content"))
               return out
+
+
+          def _converse_system(system) -> str:
+              parts = []
+              for b in system if isinstance(system, list) else []:
+                  if isinstance(b, dict) and "text" in b:
+                      parts.append(str(b["text"]))
+                  elif isinstance(b, dict) and isinstance(b.get("guardContent"), dict):
+                      parts.append(_guard_text(b["guardContent"]))
+              return " ".join(parts)
 
 
           def check_body(dialect: str, family: str | None, body: dict) -> dict:
@@ -1095,7 +1521,7 @@ Resources:
                                      for m in body.get("messages") or [] if isinstance(m, dict)]
                   system = body.get("system")
                   if isinstance(system, list):
-                      out["system"] = " ".join(str(s.get("text", "")) for s in system if isinstance(s, dict))
+                      out["system"] = _converse_system(system)
                   tools = ((body.get("toolConfig") or {}).get("tools") or []) if isinstance(body.get("toolConfig"), dict) else []
                   out["tools"] = [{"name": str((t.get("toolSpec") or {}).get("name", "")), "input_schema": {"type": "object"}}
                                   for t in tools if isinstance(t, dict) and isinstance(t.get("toolSpec"), dict)]
@@ -1120,6 +1546,30 @@ Resources:
 
           # Answers, streamed or not, read back into a message.
 
+          def _obj(value) -> dict:
+              """A part of a stream or answer that must be an object: {} when absent, Unreadable when not."""
+              if value is None:
+                  return {}
+              if not isinstance(value, dict):
+                  raise Unreadable("a part of the answer is not an object")
+              return value
+
+
+          def _str(value) -> str:
+              if value is None:
+                  return ""
+              if not isinstance(value, str):
+                  raise Unreadable("a text part of the answer is not text")
+              return value
+
+
+          def _index(event: dict):
+              i = event.get("index", 0)
+              if isinstance(i, bool) or not isinstance(i, (int, str)):
+                  raise Unreadable("a stream index is not a number")
+              return i
+
+
           def _sse_events(text: str):
               event, out = None, []
               for line in text.splitlines():
@@ -1130,9 +1580,12 @@ Resources:
                       if data == "[DONE]":
                           continue
                       try:
-                          out.append((event, json.loads(data)))
-                      except ValueError:
+                          parsed = json.loads(data)
+                      except (ValueError, RecursionError):
                           raise Unreadable("stream event is not JSON")
+                      if not isinstance(parsed, dict):
+                          raise Unreadable("stream event is not an object")
+                      out.append((event, parsed))
                       event = None
               return out
 
@@ -1153,20 +1606,20 @@ Resources:
               for e in events:
                   kind = e.get("type")
                   if kind == "message_start":
-                      msg = dict(e.get("message") or {})
+                      msg = dict(_obj(e.get("message")))
                   elif kind == "content_block_start":
-                      block = dict(e.get("content_block") or {})
+                      block = dict(_obj(e.get("content_block")))
                       if block.get("type") in ("tool_use", "server_tool_use"):
                           block["_json"] = ""
-                      blocks[e.get("index", 0)] = block
+                      blocks[_index(e)] = block
                   elif kind == "content_block_delta":
-                      block, d = blocks.setdefault(e.get("index", 0), {"type": "text", "text": ""}), e.get("delta") or {}
+                      block, d = blocks.setdefault(_index(e), {"type": "text", "text": ""}), _obj(e.get("delta"))
                       if d.get("type") == "text_delta":
-                          block["text"] = block.get("text", "") + d.get("text", "")
+                          block["text"] = _str(block.get("text")) + _str(d.get("text"))
                       elif d.get("type") == "input_json_delta":
-                          block["_json"] = block.get("_json", "") + d.get("partial_json", "")
+                          block["_json"] = _str(block.get("_json")) + _str(d.get("partial_json"))
                       elif d.get("type") == "thinking_delta":
-                          block["thinking"] = block.get("thinking", "") + d.get("thinking", "")
+                          block["thinking"] = _str(block.get("thinking")) + _str(d.get("thinking"))
               content = []
               for i in sorted(blocks):
                   block = blocks[i]
@@ -1224,31 +1677,75 @@ Resources:
               choices, cid = {}, None
               for e in events:
                   cid = cid or e.get("id")
-                  for ch in e.get("choices") or []:
-                      msg = choices.setdefault(ch.get("index", 0), {"role": "assistant", "content": "", "tool_calls": {}})
-                      d = ch.get("delta") or {}
-                      msg["content"] += d.get("content") or ""
-                      for tc in d.get("tool_calls") or []:
-                          slot = msg["tool_calls"].setdefault(tc.get("index", 0), {"id": None, "type": "function",
-                                                                                    "function": {"name": "", "arguments": ""}})
+                  chs = e.get("choices") if e.get("choices") is not None else []
+                  if not isinstance(chs, list):
+                      raise Unreadable("chunk choices are not a list")
+                  for ch in chs:
+                      ch = _obj(ch)
+                      msg = choices.setdefault(_index(ch), {"role": "assistant", "content": "", "tool_calls": {}, "extra": ""})
+                      d = _obj(ch.get("delta"))
+                      msg["content"] += _content_str(d.get("content"))
+                      for k in ("refusal", "reasoning_content", "reasoning"):
+                          msg["extra"] += _content_str(d.get(k)) if not isinstance(d.get(k), dict) else json.dumps(d[k])
+                      calls = d.get("tool_calls") if d.get("tool_calls") is not None else []
+                      if not isinstance(calls, list):
+                          raise Unreadable("chunk tool calls are not a list")
+                      if isinstance(d.get("function_call"), dict):  # the legacy single function call
+                          calls = calls + [{"index": "function_call", "function": d["function_call"]}]
+                      for tc in calls:
+                          tc = _obj(tc)
+                          slot = msg["tool_calls"].setdefault(_index(tc), {"id": None, "type": "function",
+                                                                           "function": {"name": "", "arguments": ""}})
                           slot["id"] = slot["id"] or tc.get("id")
-                          fn = tc.get("function") or {}
-                          slot["function"]["name"] += fn.get("name") or ""
-                          slot["function"]["arguments"] += fn.get("arguments") or ""
+                          fn = _obj(tc.get("function"))
+                          slot["function"]["name"] += _str(fn.get("name"))
+                          slot["function"]["arguments"] += _str(fn.get("arguments"))
               out = []
-              for i in sorted(choices):
+              for i in sorted(choices, key=str):
                   msg = choices[i]
-                  calls = [msg["tool_calls"][k] for k in sorted(msg["tool_calls"])]
-                  msg = {"role": "assistant", "content": msg["content"] or None, **({"tool_calls": calls} if calls else {})}
+                  calls = [msg["tool_calls"][k] for k in sorted(msg["tool_calls"], key=str)]
+                  content = "\n".join(t for t in (msg["content"], msg["extra"]) if t)
+                  msg = {"role": "assistant", "content": content or None, **({"tool_calls": calls} if calls else {})}
                   out.append({"index": i, "message": msg})
               return {"id": cid, "choices": out}
+
+
+          def _content_str(value) -> str:
+              """OpenAI message content: text, or a list of parts with text."""
+              if value is None:
+                  return ""
+              if isinstance(value, str):
+                  return value
+              if isinstance(value, list):
+                  return "".join(_str(p.get("text")) if isinstance(p, dict) else _str(p) for p in value)
+              raise Unreadable("message content is neither text nor parts")
+
+
+          def _openai_message(msg: dict) -> dict:
+              """An OpenAI assistant message with everything it says as content or tool calls: a refusal,
+              an audio transcript and reasoning as text, a legacy function_call as a tool call."""
+              texts = [_content_str(msg.get("content"))]
+              for k in ("refusal", "reasoning_content"):
+                  texts.append(_content_str(msg.get(k)))
+              reasoning = msg.get("reasoning")
+              texts.append(_content_str(reasoning) if not isinstance(reasoning, dict) else json.dumps(reasoning))
+              audio = msg.get("audio")
+              if isinstance(audio, dict):
+                  texts.append(_str(audio.get("transcript")))
+              calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+              if isinstance(msg.get("function_call"), dict):
+                  fc = msg["function_call"]
+                  calls = calls + [{"id": "function_call", "type": "function",
+                                    "function": {"name": _str(fc.get("name")), "arguments": _str(fc.get("arguments"))}}]
+              content = "\n".join(t for t in texts if t)
+              return {"role": "assistant", "content": content or None, **({"tool_calls": calls} if calls else {})}
 
 
           def _responses_message(events) -> dict:
               """An OpenAI Responses stream -> its response. A stream may end completed, incomplete (the
               output limit) or failed; whatever was produced is the answer."""
               final = [e for e in events if e.get("type") in ("response.completed", "response.incomplete", "response.failed")]
-              resp = (final[-1].get("response") or {}) if final else {}
+              resp = _obj(final[-1].get("response")) if final else {}
               if isinstance(resp.get("output"), list) and resp["output"]:
                   return resp
               text = "".join(str(e.get("delta", "")) for e in events if e.get("type") == "response.output_text.delta")
@@ -1260,13 +1757,21 @@ Resources:
 
           def _eventstream_events(raw: bytes) -> list:
               """An AWS event stream (application/vnd.amazon.eventstream) -> its events as JSON. Model
-              chunks (`chunk`, base64 in `bytes`) are decoded; Converse events are keyed by their type."""
+              chunks (`chunk`, base64 in `bytes`) are decoded; Converse events are keyed by their type.
+              A truncated or malformed frame is Unreadable."""
+              try:
+                  return _eventstream_frames(raw)
+              except (IndexError, struct.error, UnicodeDecodeError) as exc:
+                  raise Unreadable("malformed event stream: %s" % type(exc).__name__)
+
+
+          def _eventstream_frames(raw: bytes) -> list:
               out, i = [], 0
               while i < len(raw):
-                  if i + 12 > len(raw):
+                  if i + 16 > len(raw):
                       raise Unreadable("truncated event stream")
                   total, hlen = struct.unpack(">II", raw[i:i + 8])
-                  if total < 16 or i + total > len(raw):
+                  if total < 16 or hlen > total - 16 or i + total > len(raw):
                       raise Unreadable("bad event stream frame")
                   headers, j, end = {}, i + 12, i + 12 + hlen
                   while j < end:
@@ -1288,6 +1793,8 @@ Resources:
                               raise Unreadable("event stream header type %d" % kind)
                           value = raw[j:j + size]
                           j += size
+                      if j > end:
+                          raise Unreadable("event stream header runs past its frame")
                       headers[name] = value
                   payload = raw[end:i + total - 4]
                   i += total
@@ -1296,11 +1803,16 @@ Resources:
                   try:
                       data = json.loads(payload) if payload else {}
                       if headers.get(":event-type") == "chunk":
-                          out.append(json.loads(base64.b64decode(data["bytes"])))
+                          event = json.loads(base64.b64decode(data["bytes"]))
                       elif headers.get(":event-type"):
-                          out.append({headers[":event-type"]: data})
-                  except (ValueError, KeyError, TypeError):
+                          event = {headers[":event-type"]: data}
+                      else:
+                          continue
+                  except (ValueError, KeyError, TypeError, RecursionError):
                       raise Unreadable("event stream event is not JSON")
+                  if not isinstance(event, dict):
+                      raise Unreadable("event stream event is not an object")
+                  out.append(event)
               return out
 
 
@@ -1360,7 +1872,8 @@ Resources:
                   if isinstance(msg, dict):  # Converse and Nova
                       return [{"role": "assistant", "content": _converse_blocks(msg.get("content"))}]
               if dialect in ("openai", "bedrock") and isinstance(body.get("choices"), list):
-                  return [c["message"] for c in body["choices"] if isinstance(c, dict) and isinstance(c.get("message"), dict)]
+                  return [_openai_message(c["message"]) for c in body["choices"]
+                          if isinstance(c, dict) and isinstance(c.get("message"), dict)]
               if dialect == "responses" and isinstance(body.get("output"), list):
                   return body["output"]
               if dialect == "bedrock":
@@ -1479,8 +1992,8 @@ Resources:
 
           def _own_answer(answer: dict, request_id) -> bool:
               aid = answer.get("id") if isinstance(answer, dict) else None
-              return request_id is not None and isinstance(aid, str) and any(
-                  hmac.compare_digest(aid, _block_id(p, request_id)) for p in ("msg_straiker_", "chatcmpl-straiker-", "resp_straiker_"))
+              return request_id is not None and any(
+                  _same(aid, _block_id(p, request_id)) for p in ("msg_straiker_", "chatcmpl-straiker-", "resp_straiker_"))
 
 
           def handle_http(httpev: dict, gateway_arn: str | None, request_id: str | None, log: dict) -> dict:
@@ -1537,6 +2050,8 @@ Resources:
                          client=client, agent=None if client else ident["agent"])
               headers = ({"X-S6r-Client": client, "X-Claude-Code-Session-Id": session} if client
                          else {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session})
+              # A re-check is always the application's: never a coding agent's headers.
+              recheck_headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session}
 
               def blocked(reason, streamed=stream):
                   return _http_block(dialect, family, model, reason, streamed, bool(client), request_id)
@@ -1550,14 +2065,18 @@ Resources:
               payload.update(user_name=ident["user"], session_id=session)
 
               if phase == "request":
-                  block, reason = check(payload, headers, log)
+                  items = conversation_items(payload)
+                  block, reason = check(payload, headers, log,
+                                        (recheck_headers, lambda: recheck_body(items, ident["user"], session)))
                   if block:
                       return blocked(reason)
-                  if STRIP_METADATA and dialect == "anthropic" and "metadata" in body:
-                      forwarded = {k: v for k, v in body.items() if k != "metadata"}
+                  if STRIP_METADATA and dialect == "anthropic" and by_path and "metadata" in body:
+                      # Only on the Anthropic Messages path (a model), never on another target's traffic.
+                      forwarded = json.dumps({k: v for k, v in body.items() if k != "metadata"}).encode()
                       log["forwarded"] = "metadata-removed"
                       return {"interceptorOutputVersion": OUT_VERSION, "http": {"transformedGatewayRequest": {
-                          "body": base64.b64encode(json.dumps(forwarded).encode()).decode()}}}
+                          "body": base64.b64encode(_encode_like(forwarded, request.get("body"),
+                                                                _header(headers_in, "content-encoding"))).decode()}}}
                   return passthrough
 
               ctype = str(response.get("contentType") or _header(response.get("headers"), "content-type") or "").lower()
@@ -1598,12 +2117,14 @@ Resources:
               if _empty_reply(reply):
                   log["decision"] = "pass-empty-answer"  # a known shape with nothing in it: nothing to check
                   return passthrough
+              items = conversation_items(payload)
               if dialect == "responses":
                   prior = payload.get("input")
                   payload["input"] = ([{"role": "user", "content": prior}] if isinstance(prior, str) else list(prior or [])) + reply
               else:
                   payload["messages"] = list(payload.get("messages") or []) + reply
-              block, reason = check(payload, {**headers, "X-Straiker-Phase": "response-sync"}, log)
+              block, reason = check(payload, {**headers, "X-Straiker-Phase": "response-sync"}, log,
+                                    (recheck_headers, lambda: recheck_body(items, ident["user"], session, reply)))
               return blocked(reason, streamed) if block else passthrough
 
 
@@ -1617,7 +2138,9 @@ Resources:
                   return None
               values = {
                   "Checks": 1 if "straiker_ms" in log else 0,
-                  "Blocks": 1 if decision.startswith("block") or decision in ("fail-closed", "unreadable-block", "refused") else 0,
+                  "Blocks": 1 if decision.startswith("block") or decision in ("fail-closed", "fail-closed-no-key", "unreadable-block",
+                                                                              "refused") else 0,
+                  "Rechecks": 1 if log.get("recheck") else 0,
                   "Detections": 1 if log.get("action") == "detect" else 0,
                   "StraikerErrors": 1 if decision.startswith("fail-") or decision == "refused" else 0,
                   "FailOpenPasses": 1 if decision in ("fail-open", "unreadable-pass") else 0,
@@ -1639,18 +2162,21 @@ Resources:
               return custom if isinstance(custom, dict) else {}
 
 
-          def _fallback(event: dict, reason: str, request_id) -> dict:
-              """The answer when the interceptor itself fails: FAIL_OPEN, in the caller's own format."""
+          def _fallback(event: dict, reason: str, request_id, block: bool) -> dict:
+              """The answer when reading the traffic failed: a block in the caller's own format, or the
+              traffic as it came."""
               if "http" in event:
-                  if FAIL_OPEN:
+                  if not block:
                       return {"interceptorOutputVersion": OUT_VERSION, "http": {}}
-                  request = (event.get("http") or {}).get("gatewayRequest") or {}
+                  httpev = event.get("http") if isinstance(event.get("http"), dict) else {}
+                  request = httpev.get("gatewayRequest") if isinstance(httpev.get("gatewayRequest"), dict) else {}
                   dialect, model, stream, _ = dialect_of(str(request.get("path") or ""), {})
                   return _http_block(dialect if dialect not in (None, "count_tokens") else "anthropic", None, model, reason,
                                      stream, False, request_id)
-              mcp = event.get("mcp") or {}
-              request, response = mcp.get("gatewayRequest") or {}, mcp.get("gatewayResponse")
-              if FAIL_OPEN:
+              mcp = event.get("mcp") if isinstance(event.get("mcp"), dict) else {}
+              request = mcp.get("gatewayRequest") if isinstance(mcp.get("gatewayRequest"), dict) else {}
+              response = mcp.get("gatewayResponse") if isinstance(mcp.get("gatewayResponse"), dict) else None
+              if not block:
                   if response is None:
                       return {"interceptorOutputVersion": OUT_VERSION,
                               "mcp": {"transformedGatewayRequest": {"body": request.get("body")}}}
@@ -1663,6 +2189,14 @@ Resources:
 
           def lambda_handler(event, context):
               t0 = time.time()
+              # One deadline for this invocation's Straiker work, the key read and any re-check included,
+              # and always a second short of the function's own timeout.
+              deadline = time.monotonic() + TIMEOUT_S
+              try:
+                  deadline = min(deadline, time.monotonic() + context.get_remaining_time_in_millis() / 1000.0 - 1.0)
+              except Exception:
+                  pass
+              _budget["deadline"] = deadline
               custom = _context_custom(context)
               gateway_arn, request_id = custom.get("GATEWAY_ARN"), custom.get("REQUEST_ID")
               gateway_id = (gateway_arn or "unknown").rsplit("/", 1)[-1]
@@ -1679,10 +2213,14 @@ Resources:
                   else:
                       log.update(traffic="unknown", decision="pass")
                       out = {"interceptorOutputVersion": OUT_VERSION}
-              except Exception as exc:  # a fault here follows the same policy as an outage
-                  log.update(error="interceptor %s: %s" % (type(exc).__name__, str(exc)[:200]),
-                             decision="fail-open" if FAIL_OPEN else "fail-closed")
-                  out = _fallback(event if isinstance(event, dict) else {}, UNAVAILABLE_TEXT, request_id)
+              except Exception as exc:
+                  # An error while reading the traffic (Straiker's own failures never reach here: check()
+                  # settles them): the call is unreadable, whatever FAIL_OPEN says.
+                  why = str(exc) if isinstance(exc, Unreadable) else "interceptor %s: %s" % (type(exc).__name__, str(exc)[:200])
+                  for k in ("straiker_ms", "decision", "action"):
+                      log.pop(k, None)
+                  block, reason = unreadable(log, why)
+                  out = _fallback(event if isinstance(event, dict) else {}, reason, request_id, block)
               log["total_ms"] = round((time.time() - t0) * 1000)
               print(json.dumps({**log, **(_metrics(log, gateway_id) or {})}, default=str))
               return out
@@ -1806,7 +2344,12 @@ Resources:
           still uses the role.
 
           Deleting detaches the interceptor from every gateway first, then the invoke policy from every role
-          it is attached to, including the role of a gateway deleted before the stack.
+          it is attached to, including the role of a gateway deleted before the stack. A gateway that is
+          FAILED, or still UPDATING when the time runs out, is reported in the log and skipped, so the
+          stack can still be deleted.
+
+          Gateways are changed together: every gateway is read, then written, then waited on as a group,
+          so a stack covers dozens of gateways within the custom resource's time.
 
           The same function also answers a lookup resource (Action: Lookup) that returns the named
           gateways' service roles, so the stack can allow iam:PassRole on exactly those roles.
@@ -1815,6 +2358,7 @@ Resources:
           or Action: Lookup and GatewayIdentifiers.
           """
           import json
+          import re
           import time
           import urllib.error
           import urllib.parse
@@ -1888,16 +2432,20 @@ Resources:
                   return self._call("PUT", gateway_id, body)
 
 
+          GATEWAY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
+
+
           def gateway_id(identifier, region):
-              """A gateway id. The stack's permissions are scoped to the ids it is given, so an ARN is
-              refused with the id to use instead."""
-              identifier = identifier.strip()
+              """A gateway id: letters, digits and hyphens. The stack's permissions are scoped to the ids
+              it is given, so an ARN is refused with the id to use instead, and so is anything else (a
+              path, dots, spaces)."""
+              identifier = str(identifier).strip()
               if identifier.startswith("arn:"):
                   parts = identifier.split(":")
                   gid = parts[5].split("/", 1)[1] if len(parts) >= 6 and parts[5].startswith("gateway/") else None
                   raise ValueError("GatewayIdentifiers takes gateway ids, not ARNs%s"
                                    % (": use %s" % gid if gid else ""))
-              if not identifier or "/" in identifier or ":" in identifier:
+              if not GATEWAY_ID.match(identifier):
                   raise ValueError("Not an AgentCore gateway id: %r" % identifier)
               return identifier
 
@@ -1928,51 +2476,133 @@ Resources:
               return {k: v for k, v in gateway.items() if k not in READ_ONLY and v is not None}
 
 
-          def wait_ready(api, gid, deadline):
+          def wait_ready(api, gid, deadline, accept=("READY",)):
               while True:
                   g = api.get(gid)
                   status = g.get("status")
-                  if status == "READY":
+                  if status in accept:
                       return g
                   if status in ("FAILED", "UPDATE_UNSUCCESSFUL") or time.time() > deadline:
-                      raise RuntimeError("Gateway %s is %s: %s" % (gid, status, g.get("statusReasons")))
+                      raise Stuck("Gateway %s is %s: %s" % (gid, status, g.get("statusReasons")))
                   time.sleep(5)
 
 
+          class Stuck(RuntimeError):
+              """A gateway that is FAILED, or not READY in time."""
+
+
           IAM_PROPAGATION_S = 15
+          WRITE_RESERVE_S = 120  # time kept for writing and waiting after the gateways have been read
           # On a new stack the permission to update the named gateways is created just before the first
           # update, and measured on a fresh stack it took longer than a minute to apply: retry for 4.
           PERMISSION_RETRIES = 24
 
 
-          def set_interceptor(api, gid, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=()):
-              """Attach or detach on one gateway. Returns the gateway's service role ARN."""
-              gateway = wait_ready(api, gid, deadline)
-              role = gateway.get("roleArn")
-              current = gateway.get("interceptorConfigurations") or []
-              wanted = (with_interceptor(current, interceptor_arn, gid) if attach
-                        else without_interceptor(current, interceptor_arn))
-              if attach and policy_arn and role:
-                  api.attach_policy(role, policy_arn)  # before the gateway can call the interceptor
-                  if wanted != current:
+          def _put(api, gid, body, deadline):
+              for attempt in range(PERMISSION_RETRIES):  # a just-created permission can take minutes to apply
+                  try:
+                      return api.put(gid, body)
+                  except RuntimeError as e:
+                      if "HTTP 403" not in str(e) or attempt == PERMISSION_RETRIES - 1 or time.time() + 10 > deadline:
+                          raise
+                      time.sleep(10)
+
+
+          def apply(api, gids, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=(), skip=None, changed=None,
+                    warnings=None):
+              """Attach to, or detach from, several gateways together: all are read, then all written, then
+              all waited on. Returns the gateways now in the wanted state.
+
+              skip(gid, error) -> True passes over a gateway that cannot be changed (deleted, or stuck on
+              delete); `changed` collects the gateways written so far, so a caller can undo them."""
+              skip = skip or (lambda gid, error: False)
+              changed = [] if changed is None else changed
+              accept = ("READY",) if attach else ("READY", "FAILED")
+              plans, roles = [], set()
+              # Read every gateway, waiting for those not READY as a group, and keep time in hand for the
+              # writes, so one stuck gateway cannot use up the time the others need.
+              read_by = deadline - min(WRITE_RESERVE_S, max(0.0, deadline - time.time()) / 2)
+              ready, pending = {}, list(gids)
+              while pending:
+                  waiting = []
+                  for gid in pending:
+                      try:
+                          g = api.get(gid)
+                          status = g.get("status")
+                          if status in accept:
+                              ready[gid] = g
+                              continue
+                          if status in ("FAILED", "UPDATE_UNSUCCESSFUL") or time.time() > read_by:
+                              raise Stuck("Gateway %s is %s: %s" % (gid, status, g.get("statusReasons")))
+                          waiting.append(gid)
+                      except RuntimeError as e:
+                          if skip(gid, e):
+                              if warnings is not None and not gone(e):
+                                  warnings.append(str(e))
+                              continue
+                          raise
+                  pending = waiting
+                  if pending:
+                      time.sleep(5)
+              for gid in [g for g in gids if g in ready]:
+                  gateway = ready[gid]
+                  role = gateway.get("roleArn")
+                  current = gateway.get("interceptorConfigurations") or []
+                  wanted = (with_interceptor(current, interceptor_arn, gid) if attach
+                            else without_interceptor(current, interceptor_arn))
+                  plans.append((gid, gateway, role, current, wanted))
+              if attach and policy_arn:
+                  for _, _, role, _, _ in plans:
+                      if role and role not in roles:
+                          api.attach_policy(role, policy_arn)  # before any gateway can call the interceptor
+                          roles.add(role)
+                  if any(wanted != current for _, _, _, current, wanted in plans):
                       time.sleep(IAM_PROPAGATION_S)
-              if wanted != current:
+              done, written = [], []
+              for gid, gateway, role, current, wanted in plans:
+                  if wanted == current:
+                      done.append(gid)
+                      continue
                   body = writable(gateway)
                   if wanted:
                       body["interceptorConfigurations"] = wanted
                   else:
                       body.pop("interceptorConfigurations", None)
-                  for attempt in range(PERMISSION_RETRIES):  # a just-created permission can take minutes to apply
-                      try:
-                          api.put(gid, body)
-                          break
-                      except RuntimeError as e:
-                          if "HTTP 403" not in str(e) or attempt == PERMISSION_RETRIES - 1 or time.time() + 10 > deadline:
-                              raise
-                          time.sleep(10)
-                  wait_ready(api, gid, deadline)
-              if not attach and policy_arn and role and role not in keep_roles:
-                  api.detach_policy(role, policy_arn)
+                  try:
+                      _put(api, gid, body, deadline)
+                  except RuntimeError as e:
+                      if not attach and skip(gid, e):
+                          if warnings is not None and not gone(e):
+                              warnings.append("Gateway %s: %s" % (gid, e))
+                          continue
+                      raise
+                  changed.append(gid)
+                  written.append(gid)
+              for gid in written:
+                  try:
+                      wait_ready(api, gid, deadline, accept)
+                  except RuntimeError as e:
+                      if attach or not skip(gid, e):
+                          raise
+                      if warnings is not None:
+                          warnings.append(str(e))
+                  done.append(gid)
+              if not attach and policy_arn:
+                  for _, _, role, _, _ in plans:
+                      if role and role not in keep_roles and role not in roles:
+                          api.detach_policy(role, policy_arn)
+                          roles.add(role)
+              return [g for g in gids if g in done]
+
+
+          def set_interceptor(api, gid, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=()):
+              """Attach or detach on one gateway. Returns the gateway's service role ARN."""
+              role = None
+              apply(api, [gid], interceptor_arn, attach, deadline, policy_arn, keep_roles)
+              try:
+                  role = api.get(gid).get("roleArn")
+              except RuntimeError:
+                  pass
               return role
 
 
@@ -2008,29 +2638,32 @@ Resources:
               return isinstance(error, RuntimeError) and "HTTP 404" in str(error)
 
 
-          def detach(api, gid, arn, policy, deadline, keep_roles=()):
-              try:
-                  set_interceptor(api, gid, arn, False, deadline, policy, keep_roles)
-              except RuntimeError as e:
-                  if not gone(e):  # a gateway deleted first needs nothing
-                      raise
+          def _placeholders(event, region):
+              """ARNs that match nothing, for a scoped policy whose gateways have all been deleted: an IAM
+              policy cannot name no resource at all."""
+              parts = str(event.get("StackId", "")).split(":")
+              partition = parts[1] if len(parts) > 4 and parts[1] else "aws"
+              account = parts[4] if len(parts) > 4 and parts[4] else "*"
+              return {"GatewayArns": "arn:%s:bedrock-agentcore:%s:%s:gateway/none-deleted" % (partition, region, account),
+                      "RoleArns": "arn:%s:iam::%s:role/none-deleted" % (partition, account)}
 
 
-          def lookup(event, api, region):
+          def lookup(event, api, region, rolling_back=False):
               """The ARNs and service roles of the named gateways that exist, for the stack to scope
               UpdateGateway and iam:PassRole to. An update covers the previous list too, so gateways
-              being removed can still be detached."""
+              being removed can still be detached. A gateway deleted since the last update (or any
+              gateway, during a rollback) is passed over; a new name that does not exist is an error."""
               if event["RequestType"] == "Delete":
                   return {"GatewayArns": "", "RoleArns": ""}
               wanted = ids(event.get("ResourceProperties") or {}, region)
-              if event["RequestType"] == "Update":
-                  wanted += [g for g in ids(event.get("OldResourceProperties") or {}, region) if g not in wanted]
+              old = ids(event.get("OldResourceProperties") or {}, region) if event["RequestType"] == "Update" else []
+              wanted += [g for g in old if g not in wanted]
               gateways, roles = [], []
               for gid in wanted:
                   try:
                       g = api.get(gid)
                   except RuntimeError as e:
-                      if gone(e) and event["RequestType"] == "Update":
+                      if gone(e) and (gid in old or rolling_back):
                           continue  # deleted since: nothing to change on it
                       raise
                   if g.get("gatewayArn") and g["gatewayArn"] not in gateways:
@@ -2038,25 +2671,29 @@ Resources:
                   if g.get("roleArn") and g["roleArn"] not in roles:
                       roles.append(g["roleArn"])
               if not gateways:
-                  raise ValueError("None of the named gateways exists")
-              return {"GatewayArns": ",".join(gateways), "RoleArns": ",".join(roles)}
+                  return _placeholders(event, region)
+              return {"GatewayArns": ",".join(gateways), "RoleArns": ",".join(roles) or _placeholders(event, region)["RoleArns"]}
 
 
           def handle(event, api, region, deadline):
               props = event.get("ResourceProperties") or {}
-              if props.get("Action") == "Lookup":
-                  return lookup(event, api, region)
-              arn, policy = props["InterceptorArn"], props.get("InvokePolicyArn")
               kind = event["RequestType"]
+              if props.get("Action") == "Lookup":
+                  return lookup(event, api, region, kind == "Update" and api.rolling_back(event.get("StackId")))
+              arn, policy = props["InterceptorArn"], props.get("InvokePolicyArn")
               if kind == "Delete":
                   # Interceptors first, while every gateway can still call its interceptor; then the
-                  # invoke policy, from every role it is on, so the policy itself can be deleted.
-                  for gid in ids(props, region):
-                      detach(api, gid, arn, None, deadline)
+                  # invoke policy, from every role it is on, so the policy itself can be deleted. A gateway
+                  # deleted, FAILED or stuck is passed over, and named in the log.
+                  warnings = []
+                  apply(api, ids(props, region), arn, False, deadline, None,
+                        skip=lambda gid, e: gone(e) or isinstance(e, Stuck) or "HTTP 4" in str(e), warnings=warnings)
                   if policy:
                       for role in api.policy_roles(policy):
                           api.detach_policy(role, policy)
-                  return {"AttachedGatewayIds": ""}
+                  for w in warnings:
+                      print("not detached: %s" % w)
+                  return dict({"AttachedGatewayIds": ""}, **({"Warnings": "; ".join(warnings)[:2000]} if warnings else {}))
               new = ids(props, region)
               if not new:
                   raise ValueError("GatewayIdentifiers is empty: name at least one AgentCore gateway")
@@ -2068,23 +2705,15 @@ Resources:
                   old_arn, old_policy = old_props.get("InterceptorArn", arn), old_props.get("InvokePolicyArn")
                   old_ids = ids(old_props, region)
                   keep = roles_of(api, new) if old_policy == policy else set()
-                  for gid in old_ids:
-                      if gid not in new or old_arn != arn:
-                          detach(api, gid, old_arn, old_policy, deadline, keep)
-              attached = []
+                  leaving = [gid for gid in old_ids if gid not in new or old_arn != arn]
+                  apply(api, leaving, old_arn, False, deadline, old_policy, keep, skip=lambda gid, e: gone(e))
+              changed = []
               try:
-                  for gid in new:
-                      try:
-                          set_interceptor(api, gid, arn, True, deadline, policy)
-                      except RuntimeError as e:
-                          if gone(e) and (gid in old_ids or tolerate_gone):
-                              continue  # attached before and deleted since, or a rollback to such a list
-                          raise
-                      attached.append(gid)
+                  attached = apply(api, new, arn, True, deadline, policy, changed=changed,
+                                   skip=lambda gid, e: gone(e) and (gid in old_ids or tolerate_gone))
               except Exception:
                   if kind == "Create":  # leave no gateway half-attached by a stack that failed to create
-                      for gid in attached:
-                          detach(api, gid, arn, policy, deadline)
+                      apply(api, changed, arn, False, deadline, policy, skip=lambda gid, e: True)
                   raise
               return {"AttachedGatewayIds": ",".join(attached)}
 
@@ -2151,8 +2780,8 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmDescription: >
-        Straiker could not be reached or did not answer in time. Calls were stopped (fail closed)
-        or let through unchecked (fail open).
+        Straiker was unavailable or refused the key. Calls were stopped (fail closed), or let
+        through unchecked (fail open) when Straiker was unavailable.
       Namespace: Straiker/AgentCoreGateway
       MetricName: StraikerErrors
       Dimensions:
