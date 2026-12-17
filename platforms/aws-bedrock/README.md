@@ -13,6 +13,7 @@ The templates are in this folder and in every release, with checksums:
 | `straiker-bedrock-s3events.yaml` | `aws-bedrock-straiker-bedrock-s3events.yaml` | Optional: forwards new log objects to Straiker as they land |
 | `straiker-bedrock-ascend.yaml` | `aws-bedrock-straiker-bedrock-ascend.yaml` | Optional: lets Ascend test the AgentCore agents you choose, or all of them |
 | `straiker-bedrock-defend.yaml` | `aws-bedrock-straiker-bedrock-defend.yaml` | Optional: lets the Straiker kill switch stop and restart Bedrock agents |
+| `straiker-agentcore-gateway.yaml` | `aws-bedrock-straiker-agentcore-gateway.yaml` | Straiker runtime guardrails for Amazon Bedrock AgentCore Gateway, offered by its own Straiker integration (see below) |
 
 CloudFormation only creates stacks from templates in Amazon S3, so the console's link uses a copy
 that Straiker hosts there. It is the same file as the release asset; compare them with
@@ -102,6 +103,26 @@ is in Straiker's audit log, and the role's calls are in your CloudTrail under th
 
 What it does not cover: an agent that calls models outside Amazon Bedrock keeps reaching them (an
 AgentCore runtime is still stopped by its resource policy).
+
+**AgentCore Gateway guardrails** (`straiker-agentcore-gateway.yaml`): separate from the stacks above,
+for the Straiker **Amazon Bedrock AgentCore Gateway** integration. It needs no Straiker role in your
+account: it runs a Lambda function in your account that AgentCore Gateway calls as its REQUEST and
+RESPONSE interceptor, and that sends each MCP tool call and model call to the Straiker Detect API with
+the Straiker API key you paste into the stack. The key is a `NoEcho` parameter, stored in a new Secrets
+Manager secret (or pass `ExistingSecretArn`). The template is over 51,200 bytes, so deploy it from S3
+(the console's quick-create link, or `aws cloudformation deploy --s3-bucket`). What it creates:
+
+| Resource | What it can do |
+| --- | --- |
+| Interceptor Lambda function and its role | Write its own log group; read the Straiker key secret (and decrypt it through Secrets Manager when you pass an existing secret). It sends each tool call and model call to Straiker, with credentials in tool and server definitions (secret-named fields in any spelling, `headers` and `env` maps, URL credentials) redacted, never request headers |
+| Lambda permission | `bedrock-agentcore.amazonaws.com` may invoke the function, from gateways in this account and Region |
+| Managed policy `...InterceptorInvokePolicy...` | `lambda:InvokeFunction` on the interceptor only; attached to the service role of each gateway in `GatewayIdentifiers` (gateway ids, comma-separated without spaces; the template refuses anything else before creating a resource) |
+| Attach function and its role (custom resources) | `bedrock-agentcore:GetGateway` on gateways in this account and Region; `UpdateGateway` and `iam:PassRole` (back to AgentCore only) on exactly the gateways you name and their service roles, which a first custom resource looks up; attach or detach **only** the managed policy above (an `iam:PolicyARN` condition) and list where it is attached; read its own stack's status |
+| Log groups, alarms | 30-day logs; CloudWatch alarms when Straiker is unavailable or refuses the key, and when the interceptor fails |
+
+Creating the stack adds the interceptor to each gateway you name and leaves any other interceptor
+configuration as it is (a gateway already using its REQUEST or RESPONSE point is refused, unchanged);
+deleting it removes exactly that. The full reference is the Straiker AgentCore Gateway integration guide.
 
 ## Prerequisites
 
