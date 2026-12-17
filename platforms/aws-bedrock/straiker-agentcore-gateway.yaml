@@ -628,6 +628,24 @@ Resources:
               return True, UNSCORED_TEXT
 
 
+          _ZERO_EVENT: dict = {}  # gateway request id -> time, for prompts Straiker recorded nothing for
+
+
+          def _remember_zero_event(request_id) -> None:
+              if request_id is None:
+                  return
+              now = time.time()
+              _ZERO_EVENT[str(request_id)] = now
+              if len(_ZERO_EVENT) > 2048:
+                  for rid, at in sorted(_ZERO_EVENT.items(), key=lambda kv: kv[1])[:1024]:
+                      _ZERO_EVENT.pop(rid, None)
+
+
+          def _was_zero_event(request_id) -> bool:
+              at = _ZERO_EVENT.pop(str(request_id), None) if request_id is not None else None
+              return at is not None and time.time() - at < 900
+
+
           def _quota_probe(text: str) -> bool:
               """Claude Code's quota probe, or any call whose whole visible text is the one word "quota"."""
               return text.strip().lower() == "quota"
@@ -2205,6 +2223,8 @@ Resources:
                   block, reason = check(payload, headers, log,
                                         (recheck_headers, lambda: recheck_body(items, ident["user"], session),
                                          lambda: visible_text(items)))
+                  if client and (log.get("recheck") or log.get("decision") == "pass-quota-probe"):
+                      _remember_zero_event(request_id)
                   if block:
                       return blocked(reason)
                   if STRIP_METADATA and dialect == "anthropic" and by_path and "metadata" in body:
@@ -2263,6 +2283,13 @@ Resources:
               block, reason = check(payload, {**headers, "X-Straiker-Phase": "response-sync"}, log,
                                     (recheck_headers, lambda: recheck_body(items, ident["user"], session, reply),
                                      lambda: visible_text(list(items) + list(reply))))
+              if block and client and log.get("policy_block") and not log.get("recheck") and (
+                      _was_zero_event(request_id) or not log.get("events_replayed")):
+                  # The answer to a prompt Straiker recorded nothing for (a compaction, a title): the client
+                  # would keep a reply as that answer, so a block on it is an error even when it was scored.
+                  # The REQUEST invocation's own note says so when this container ran it; otherwise the
+                  # answer's reply does: none of the prompt's events were replayed, so none was recorded.
+                  log.update(policy_block=False, prompt_zero_event=True)
               return blocked(reason, streamed) if block else passthrough
 
 
