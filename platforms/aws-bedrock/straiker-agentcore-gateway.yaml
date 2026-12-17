@@ -274,9 +274,11 @@ Resources:
           called. A block on the response side replaces the result before the client sees it.
 
           A call whose Straiker reply reports no events (0 scored, 0 replayed) is checked again as a plain
-          conversation under the application's agent name: the same messages with their roles, as text
-          blocks (tool calls and results kept), without system turns, tool definitions or Claude Code's
-          compaction instruction, every user text labelled; on the answer side, the answer after them. The
+          conversation, under the call's own identity (a coding agent's for a coding agent's call): the same
+          messages with their roles, each user turn's text in one labelled block (instruction turns labelled
+          as such), tool calls and results kept, without the top-level system prompt, tool definitions or
+          Claude Code's compaction instruction; on the answer side, the answer after them. The newest user
+          message alone is checked again the same way when its text may not have been read as the prompt. The
           re-check's verdict stands; if it too scores nothing, the call is blocked. A coding agent gets an
           HTTP 400 error, not a reply it would keep, for any block that is not a verdict on a scored call.
 
@@ -304,7 +306,7 @@ Resources:
                                          denies a tool call; "result": an isError tool result
             MODEL_BLOCK_STYLE            "reply" (default): HTTP 200 with the block as the assistant's
                                          reply; "error": HTTP 403 in the provider's error format.
-                                         Coding agents always get "reply"
+                                         Coding agents get "reply" or an HTTP 400 (see handle_http)
             RESULT_SCAN                  "pair" (default) or "single", see the README
             STRIP_METADATA               "true": drop `metadata` from Anthropic Messages bodies after
                                          the check (Bedrock rejects Claude Code's metadata.user_id)
@@ -733,7 +735,7 @@ Resources:
               for extra in ("refusal", "reasoning_content"):
                   if isinstance(item.get(extra), str):
                       out.append(item[extra])
-              for call in item.get("tool_calls") or []:
+              for call in item.get("tool_calls") if isinstance(item.get("tool_calls"), list) else []:
                   fn = call.get("function") if isinstance(call, dict) and isinstance(call.get("function"), dict) else {}
                   out.append("%s %s" % (fn.get("name", ""), fn.get("arguments", "")))
               if isinstance(item.get("function_call"), dict):
@@ -850,15 +852,13 @@ Resources:
 
 
           def _clean(blocks: list, role: str) -> list:
-              """Text without the compaction instruction and without empty parts; user text labelled, and
-              an instruction turn's text labelled as such."""
-              label = {"user": LABEL, "system": INSTRUCTIONS_LABEL}.get(role, "")
+              """Text without the compaction instruction and without empty parts (labelled by the caller)."""
               out = []
               for b in blocks:
                   if b["type"] == "text":
                       text = _strip_instructions(b["text"]).strip()
                       if text:
-                          out.append({"type": "text", "text": label + text})
+                          out.append({"type": "text", "text": text})
                   elif b["type"] == "tool_result":
                       b = dict(b, content=[{"type": "text", "text": t} for t in
                                            (_strip_instructions(c["text"]).strip() for c in b["content"]) if t])
@@ -868,28 +868,72 @@ Resources:
               return out
 
 
-          def newest_body(items, user: str, session: str) -> dict | None:
-              """The newest prompt alone, every part labelled, when one of its parts starts as a coding
-              agent's own internal prompt (Claude Code puts its reminders in a part before the user's)."""
-              texts = [t.strip() for t in newest_prompt(items) if t.strip()]
-              if not any(t.startswith(_CLIENT_PREFIXES) for t in texts):
+          REMINDER_TAG = "<system-reminder"  # how Claude Code marks the context it adds to a user message
+
+
+          def _skill_call_ids(items) -> set:
+              """The ids of the conversation's calls to a tool named Skill."""
+              ids = set()
+              for item in items if isinstance(items, list) else []:
+                  content = item.get("content") if isinstance(item, dict) else None
+                  for b in content if isinstance(content, list) else []:
+                      if isinstance(b, dict) and b.get("type") == "tool_use" and str(b.get("name", "")).lower() == "skill":
+                          ids.add(str(b.get("id")))
+              return ids
+
+
+          def newest_body(items, user: str, session: str, coding: bool = False) -> dict | None:
+              """The newest user message alone, checked again when its text may not have been read as the
+              prompt: a part starts as one of a coding agent's own internal prompts; its last text part is
+              wrapped as Claude Code's added context; or, for a coding agent, its text is spread over
+              several parts that are not added context, or sits beside a Skill tool result. All its text
+              parts go in one labelled block, newest first."""
+              converted = None
+              for item in reversed(items if isinstance(items, list) else []):
+                  candidate = _recheck_message(item)
+                  if candidate and candidate[0] == "user":
+                      converted = candidate
+                      break
+              if converted is None:
                   return None
-              return {"messages": [{"role": "user", "content": [{"type": "text", "text": LABEL + t} for t in texts]}],
+              texts = [b["text"].strip() for b in converted[1] if b["type"] == "text" and b["text"].strip()]
+              if not texts:
+                  return None
+              skills = _skill_call_ids(items)
+              reasons = (any(t.startswith(_CLIENT_PREFIXES) for t in texts) or texts[-1].startswith(REMINDER_TAG)
+                         or (coding and (sum(1 for t in texts if not t.startswith(REMINDER_TAG)) > 1
+                                         or any(b["type"] == "tool_result" and b["tool_use_id"] in skills for b in converted[1]))))
+              if not reasons:
+                  return None
+              return {"messages": [{"role": "user", "content": [{"type": "text", "text": LABEL + "\n\n".join(reversed(texts))}]}],
                       "user_name": user, "session_id": session}
 
 
           def recheck_body(prompt_items, user: str, session: str, answer_items=None) -> dict | None:
-              """The call as a plain conversation: its messages in order, with their roles, as text blocks
-              (tool calls and results kept as such), without system turns, tool definitions or Claude Code's
-              compaction instruction; on the answer side, the answer after them. None: the call has no
-              text."""
+              """The call as a plain conversation: its messages in order, with their roles; each user turn's
+              text in one labelled block (an instruction turn's labelled as such) and its tool results in a
+              message of their own; tool calls kept; without the top-level system prompt, tool definitions or
+              Claude Code's compaction instruction; on the answer side, the answer after them. None: the call
+              has no text."""
               messages = []
               for item in list(prompt_items if isinstance(prompt_items, list) else []) + list(answer_items or []):
                   converted = _recheck_message(item)
-                  if converted:
-                      blocks = _clean(converted[1], converted[0])
-                      if blocks:  # an instruction turn is sent as the user's, labelled
-                          messages.append({"role": "assistant" if converted[0] == "assistant" else "user", "content": blocks})
+                  if not converted:
+                      continue
+                  role, blocks = converted[0], _clean(converted[1], converted[0])
+                  if role == "assistant":
+                      if blocks:
+                          messages.append({"role": "assistant", "content": blocks})
+                      continue
+                  # A user (or instruction) turn: its tool results in a message of their own, then its text
+                  # in one labelled block, so every part of it is read as what the user sent.
+                  results = [b for b in blocks if b["type"] != "text"]
+                  texts = [b["text"] for b in blocks if b["type"] == "text"]
+                  if results:
+                      messages.append({"role": "user", "content": results})
+                  if texts:
+                      label = INSTRUCTIONS_LABEL if role == "system" else LABEL
+                      messages.append({"role": "user", "content": [{"type": "text", "text": label + "\n\n".join(texts)}]})
               if not messages:
                   return None
               return {"messages": messages, "user_name": user, "session_id": session}
@@ -1471,8 +1515,9 @@ Resources:
 
 
           def compaction_call(body: dict) -> bool:
-              """True for a coding agent's compaction request: the answer replaces the conversation."""
-              text = _system_head(body) + "\n" + visible_text(conversation_items(body))
+              """True for a coding agent's compaction request, whose answer replaces the conversation: the
+              client's own wording in the system prompt or the newest user message (where all three put it)."""
+              text = _system_head(body) + "\n" + "\n".join(newest_prompt(conversation_items(body)))
               return any(all(sign in text for sign in signs) for signs in _COMPACTION_SIGNS)
 
 
@@ -2304,8 +2349,9 @@ Resources:
                          client=client, agent=None if client else ident["agent"])
               headers = ({"X-S6r-Client": client, "X-Claude-Code-Session-Id": session} if client
                          else {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session})
-              # A re-check is always the application's: never a coding agent's headers.
-              recheck_headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session}
+              # A re-check runs under the same identity as the call: a coding agent's policy for a coding
+              # agent's call (its controls apply), the application's otherwise.
+              recheck_headers = headers
 
               def blocked(reason, streamed=stream):
                   # A compaction's answer replaces the conversation: any block on it is an error.
@@ -2326,8 +2372,8 @@ Resources:
                   items = conversation_items(payload)
                   block, reason = check(payload, headers, log,
                                         (recheck_headers, lambda: recheck_body(items, ident["user"], session),
-                                         lambda: visible_text(items), lambda: newest_body(items, ident["user"], session)))
-                  if error_client and (log.get("recheck") or log.get("decision") == "pass-quota-probe"):
+                                         lambda: visible_text(items), lambda: newest_body(items, ident["user"], session, bool(client))))
+                  if error_client and (log.get("recheck_reason") == "no-events" or log.get("decision") == "pass-quota-probe"):
                       _remember_zero_event(request_id)
                   if block:
                       return blocked(reason)
@@ -2389,7 +2435,7 @@ Resources:
                                      lambda: visible_text(list(items) + list(reply))))
               noted = _was_zero_event(request_id)
               if block and error_client and log.get("policy_block") and not log.get("recheck") and (
-                      noted or (log.get("events_replayed") == 0 and not FAIL_OPEN)):
+                      noted or (type(log.get("events_replayed")) is int and log["events_replayed"] == 0 and not FAIL_OPEN)):
                   # The answer to a prompt Straiker recorded nothing for (a compaction, a suggestion): the
                   # client would keep a reply as that answer, so a block on it is an error even when it was
                   # scored. The REQUEST invocation's note says so when this container ran it; otherwise the
