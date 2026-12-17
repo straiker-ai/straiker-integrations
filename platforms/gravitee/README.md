@@ -11,7 +11,7 @@ model call. It is published here as a release asset, with a checksum:
 
 | Release asset | SHA-256 | What it is |
 | --- | --- | --- |
-| `gravitee-policy-straiker-0.1.0.zip` | `06679225b440a61be47bbb21a69fabfd9e107c19b463894093c9441c90713dce` | The plugin, version 0.1.0 |
+| `gravitee-policy-straiker-0.1.0.zip` | `ebaa9b23e38fc8bf4e0015add072c32382079564ab202eeacbfa30f27b920acd` | The plugin, version 0.1.0 |
 
 Tested on Gravitee APIM **4.14.11** Community Edition (official Docker images, no license), with
 v4 HTTP proxy APIs. It is built for the Gravitee APIM 4.x policy API.
@@ -36,8 +36,8 @@ Nothing in a cloud account. The plugin changes only what you install and configu
 
 At runtime the policy sends each model call's body (the conversation, the user from the token
 your plan verified, and a session id) to `https://api.prod.straiker.ai/api/v3/detect`, and then
-the model's answer. To identify the caller it reads the request's `User-Agent` and session headers
-and the verified token's claims. It redacts credentials found in tool definitions before sending,
+the model's answer. To identify the caller it reads the request's `User-Agent`, `originator` and
+session headers, the shape of the body, and the verified token's claims. It redacts credentials found in tool definitions before sending,
 and the model still receives the request unchanged. It sends nothing else and opens no other
 connection.
 
