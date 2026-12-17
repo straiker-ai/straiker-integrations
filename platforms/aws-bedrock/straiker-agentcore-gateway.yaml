@@ -502,25 +502,34 @@ Resources:
               raise Unavailable("unreachable")
 
 
+          def _word(value):
+              return value.strip().lower() if isinstance(value, str) else value
+
+
           def verdict(answer) -> tuple[bool, str | None]:
               """(block, reason) from either reply shape: the gateway reply (hookSpecificOutput and a
-              straiker block) or the verdict ({action, blocked_by, block_message}). A reply with neither
-              decision is no decision at all: Unavailable."""
+              straiker block) or the verdict ({action, blocked_by, block_message}).
+
+              Any block signal blocks, whatever else the reply says and in any letter case: a deny, a
+              block action, or a non-empty blocked_by. Without one, the reply must carry a known allowing
+              decision; anything else ("ask", "error", "redact", or nothing) is no decision: Unavailable."""
               if not isinstance(answer, dict):
                   raise Unavailable("Straiker's reply is not an object")
               hso = answer.get("hookSpecificOutput")
-              decision = hso.get("permissionDecision") if isinstance(hso, dict) else None
-              action = answer.get("action")
+              decision = _word(hso.get("permissionDecision")) if isinstance(hso, dict) else None
+              action = _word(answer.get("action"))
               s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
-              # Only known values count. Anything else ("ask", "error", "redact") is no decision at all.
-              if (decision is not None and decision not in ("allow", "deny")) \
-                      or (action is not None and action not in ("allow", "detect", "block")) \
-                      or (s.get("action") is not None and s.get("action") not in ("allow", "detect", "block")):
+              s_action = _word(s.get("action"))
+              reason = answer.get("stopReason") or answer.get("block_message")
+              if decision == "deny" or "block" in (action, s_action) or s.get("blocked_by") or answer.get("blocked_by"):
+                  return True, reason
+              if (decision is not None and decision != "allow") \
+                      or (action is not None and action not in ("allow", "detect")) \
+                      or (s_action is not None and s_action not in ("allow", "detect")):
                   raise Unavailable("Straiker's reply has an unknown decision")
               if decision is None and action is None:
                   raise Unavailable("Straiker's reply has no decision")
-              block = decision == "deny" or action == "block" or bool(s.get("blocked_by")) or bool(answer.get("blocked_by"))
-              return block, answer.get("stopReason") or answer.get("block_message")
+              return False, reason
 
 
           def unreadable(log: dict, why: str) -> tuple[bool, str]:
@@ -583,9 +592,11 @@ Resources:
           def check(payload: dict, headers: dict, log: dict, recheck=None) -> tuple[bool, str]:
               """Send one call to Straiker. Returns (block, reason).
 
-              recheck, when given, is (headers, build, text): build() returns the call as a plain
+              recheck, when given, is (headers, build, text[, newest]): build() returns the call as a plain
               conversation (see recheck_body), or None when it has no text; text() is the call's visible
-              text. It is used only when the reply reports no events.
+              text; newest(), if given, returns the newest prompt alone when it starts as a coding agent's
+              own internal prompt (see newest_body), or None. The re-check runs when the reply reports no
+              events, and the newest prompt's when the call was scored but its newest prompt starts so.
 
               log["policy_block"] is set only for a block that is Straiker's verdict on a call it scored:
               every other block (a re-check's, an outage, a refused key, unreadable traffic) is not, and a
@@ -600,7 +611,11 @@ Resources:
                   log["policy_block"] = bool(scored or replayed)
                   return True, reason or DEFAULT_BLOCK_TEXT
               if scored or replayed:
-                  return False, ""
+                  newest = recheck[3]() if recheck and len(recheck) > 3 else None
+                  if newest is None:
+                      return False, ""
+                  log["recheck_reason"] = "newest-prompt"
+                  return _recheck(newest, recheck[0], log)
               # The reply reports no events: an unread call is not an allowed one. Check it again, as a
               # plain conversation.
               if recheck and _quota_probe(recheck[2]()):
@@ -609,8 +624,13 @@ Resources:
               body = recheck[1]() if recheck else None
               if body is None:
                   return unreadable(log, "the call has no text to check")
+              log["recheck_reason"] = "no-events"
+              return _recheck(body, recheck[0], log)
+
+
+          def _recheck(body: dict, headers: dict, log: dict) -> tuple[bool, str]:
               log["recheck"] = True
-              asked = _ask(body, recheck[0], log, "recheck_")
+              asked = _ask(body, headers, log, "recheck_")
               log["straiker_ms"] = log.get("straiker_ms", 0) + log.get("recheck_straiker_ms", 0)
               if asked[0] == "decided":
                   return asked[1], asked[2]
@@ -622,8 +642,8 @@ Resources:
               if any(_events(answer)):
                   log["decision"] = "allow"
                   return False, ""
-              # The interceptor read the call, and Straiker scored nothing in it twice: always stopped,
-              # whatever AllowUnreadable says (that setting is for traffic the interceptor cannot read).
+              # The interceptor read the call, and Straiker scored nothing in it: always stopped, whatever
+              # AllowUnreadable says (that setting is for traffic the interceptor cannot read).
               log.update(decision="block-unscored", error="no events on the call or its re-check")
               return True, UNSCORED_TEXT
 
@@ -741,6 +761,7 @@ Resources:
 
 
           LABEL = "Message:\n"  # starts every user text of a re-check, so none starts as a client's own prompt does
+          INSTRUCTIONS_LABEL = "Instructions:\n"  # starts the text of an instruction turn inside the conversation
 
 
           def _strip_instructions(text: str) -> str:
@@ -801,9 +822,11 @@ Resources:
               """One conversation item (Anthropic or OpenAI message, Responses item) as (role, blocks)."""
               if isinstance(item, str):
                   return "user", [{"type": "text", "text": item}]
-              if not isinstance(item, dict) or item.get("role") in ("system", "developer"):
+              if not isinstance(item, dict):
                   return None
               kind, role = item.get("type"), item.get("role")
+              if role in ("system", "developer"):  # an instruction turn inside the conversation (OpenAI)
+                  return "system", _text_blocks(item.get("content"))
               if kind in ("function_call", "custom_tool_call", "mcp_call", "local_shell_call"):
                   return "assistant", [_tool_use(item.get("call_id") or item.get("id"), item.get("name"),
                                                  item.get("arguments", item.get("input", item.get("action"))))]
@@ -827,13 +850,15 @@ Resources:
 
 
           def _clean(blocks: list, role: str) -> list:
-              """Text without the compaction instruction and without empty parts; user text labelled."""
+              """Text without the compaction instruction and without empty parts; user text labelled, and
+              an instruction turn's text labelled as such."""
+              label = {"user": LABEL, "system": INSTRUCTIONS_LABEL}.get(role, "")
               out = []
               for b in blocks:
                   if b["type"] == "text":
                       text = _strip_instructions(b["text"]).strip()
                       if text:
-                          out.append({"type": "text", "text": (LABEL + text) if role == "user" else text})
+                          out.append({"type": "text", "text": label + text})
                   elif b["type"] == "tool_result":
                       b = dict(b, content=[{"type": "text", "text": t} for t in
                                            (_strip_instructions(c["text"]).strip() for c in b["content"]) if t])
@@ -841,6 +866,16 @@ Resources:
                   else:
                       out.append(b)
               return out
+
+
+          def newest_body(items, user: str, session: str) -> dict | None:
+              """The newest prompt alone, every part labelled, when one of its parts starts as a coding
+              agent's own internal prompt (Claude Code puts its reminders in a part before the user's)."""
+              texts = [t.strip() for t in newest_prompt(items) if t.strip()]
+              if not any(t.startswith(_CLIENT_PREFIXES) for t in texts):
+                  return None
+              return {"messages": [{"role": "user", "content": [{"type": "text", "text": LABEL + t} for t in texts]}],
+                      "user_name": user, "session_id": session}
 
 
           def recheck_body(prompt_items, user: str, session: str, answer_items=None) -> dict | None:
@@ -853,8 +888,8 @@ Resources:
                   converted = _recheck_message(item)
                   if converted:
                       blocks = _clean(converted[1], converted[0])
-                      if blocks:
-                          messages.append({"role": converted[0], "content": blocks})
+                      if blocks:  # an instruction turn is sent as the user's, labelled
+                          messages.append({"role": "assistant" if converted[0] == "assistant" else "user", "content": blocks})
               if not messages:
                   return None
               return {"messages": messages, "user_name": user, "session_id": session}
@@ -1409,6 +1444,50 @@ Resources:
                       return None, None
                   return client, _header(headers, session_header)
               return None, None
+
+
+          def _ua_client(headers: dict) -> str | None:
+              """The coding agent a call's User-Agent (or Codex's originator) names. It decides only how a
+              block is answered (an error rather than a reply the agent would keep): a caller claiming to be
+              one can only turn a reply into an error. Straiker's view of the caller needs the body too
+              (see _coding_client)."""
+              ua = (_header(headers, "user-agent") or "").lower()
+              originator = (_header(headers, "originator") or "").lower()
+              for prefix, client, _ in _CODING_CLIENTS:
+                  if ua.startswith(prefix) or (client == "codex" and originator.startswith("codex")):
+                      return client
+              return None
+
+
+          # Coding agents' own compaction requests, by their own wording: Claude Code's two sentences, Codex's
+          # checkpoint instruction, OpenCode's summarization prompt.
+          _COMPACTION_SIGNS = (
+              ("Respond with TEXT ONLY. Do NOT call any tools.",
+               "Your task is to create a detailed summary of the conversation so far"),
+              ("You are performing a CONTEXT CHECKPOINT COMPACTION",),
+              ("You are an anchored context summarization assistant",),
+              ("Create a new anchored summary from the conversation history",),
+          )
+
+
+          def compaction_call(body: dict) -> bool:
+              """True for a coding agent's compaction request: the answer replaces the conversation."""
+              text = _system_head(body) + "\n" + visible_text(conversation_items(body))
+              return any(all(sign in text for sign in signs) for signs in _COMPACTION_SIGNS)
+
+
+          # Claude Code's own prompt prefixes for its internal calls. A newest prompt that starts like one is
+          # checked again on its own, labelled, even when the rest of the call was scored.
+          _CLIENT_PREFIXES = ("[SUGGESTION MODE:", "The user stepped away and is coming back.", "Base directory for this skill:")
+
+
+          def newest_prompt(items) -> list:
+              """The text parts of the newest user message (not tool results)."""
+              for item in reversed(items if isinstance(items, list) else []):
+                  converted = _recheck_message(item)
+                  if converted and converted[0] == "user":
+                      return [b["text"] for b in converted[1] if b["type"] == "text"]
+              return []
 
 
           def _decode(b64, encoding: str | None = None) -> bytes:
@@ -2056,12 +2135,29 @@ Resources:
                       "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "content_filter"}],
                       "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
               if dialect == "responses":
-                  resp = {"id": _block_id("resp_straiker_", request_id), "object": "response", "status": "completed",
-                          "model": model, "output": [{"type": "message", "role": "assistant", "status": "completed",
-                                                      "content": [{"type": "output_text", "text": text, "annotations": []}]}]}
+                  item_id = _block_id("msg_straiker_", request_id)
+                  part = {"type": "output_text", "text": text, "annotations": []}
+                  item = {"id": item_id, "type": "message", "role": "assistant", "status": "completed", "content": [part]}
+                  resp = {"id": _block_id("resp_straiker_", request_id), "object": "response", "created_at": int(time.time()),
+                          "status": "completed", "model": model, "output": [item],
+                          "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
                   if stream:
-                      return "text/event-stream", "event: response.completed\ndata: %s\n\n" % json.dumps(
-                          {"type": "response.completed", "response": resp})
+                      # The whole sequence a Responses stream has: clients such as Codex build the answer
+                      # from the output item events, not from the final response alone.
+                      at = {"item_id": item_id, "output_index": 0, "content_index": 0}
+                      events = [
+                          ("response.created", {"response": dict(resp, status="in_progress", output=[])}),
+                          ("response.output_item.added", {"output_index": 0, "item": dict(item, status="in_progress", content=[])}),
+                          ("response.content_part.added", dict(at, part=dict(part, text=""))),
+                          ("response.output_text.delta", dict(at, delta=text)),
+                          ("response.output_text.done", dict(at, text=text)),
+                          ("response.content_part.done", dict(at, part=part)),
+                          ("response.output_item.done", {"output_index": 0, "item": item}),
+                          ("response.completed", {"response": resp}),
+                      ]
+                      return "text/event-stream", "".join(
+                          "event: %s\ndata: %s\n\n" % (name, json.dumps(dict(data, type=name, sequence_number=i)))
+                          for i, (name, data) in enumerate(events))
                   return "application/json", json.dumps(resp)
               mid = _block_id("msg_straiker_", request_id)
               intervened = {"amazon-bedrock-guardrailAction": "INTERVENED"}  # as a Bedrock guardrail reports it
@@ -2164,8 +2260,8 @@ Resources:
               except Unreadable as exc:
                   if path_dialect not in (None, "count_tokens"):
                       block, reason = unreadable(log, str(exc))
-                      return _http_block(path_dialect, None, path_model, reason, path_stream, False, request_id) if block \
-                          else passthrough
+                      return _http_block(path_dialect, None, path_model, reason, path_stream, bool(_ua_client(headers_in)),
+                                         request_id, policy_block=False) if block else passthrough
                   log["decision"] = "pass"
                   return passthrough
               body = _json_body(raw) if raw else None
@@ -2189,12 +2285,17 @@ Resources:
                   return passthrough
               if not isinstance(body, dict):
                   block, reason = unreadable(log, "model request body is not a JSON object")
-                  return _http_block(dialect, None, path_model, reason, path_stream, False, request_id) if block else passthrough
+                  return _http_block(dialect, None, path_model, reason, path_stream, bool(_ua_client(headers_in)), request_id,
+                                     policy_block=False) if block else passthrough
 
               ident = identity(request, gateway_arn, request_id)
               model = body.get("model") or path_model
               family = bedrock_family(dialect, body, model) if dialect in ("bedrock", "converse") else None
               client, client_session = _coding_client(headers_in, dialect, body)
+              # How a block is answered: as an error for a coding agent (by its User-Agent, or by its own
+              # compaction request), whose client would keep a reply as the model's answer.
+              compaction = compaction_call(body)
+              error_client = client or _ua_client(headers_in) or ("compaction" if compaction else None)
               caller_session = body.get("session_id") if isinstance(body.get("session_id"), str) and body.get("session_id") else None
               supplied = client_session or caller_session
               session = scoped_session(supplied, ident["user"], client or ident["agent"]) if supplied else ident["session"]
@@ -2207,8 +2308,11 @@ Resources:
               recheck_headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session}
 
               def blocked(reason, streamed=stream):
-                  return _http_block(dialect, family, model, reason, streamed, bool(client), request_id,
-                                     bool(log.get("policy_block")))
+                  # A compaction's answer replaces the conversation: any block on it is an error.
+                  verdict = bool(log.get("policy_block")) and not compaction
+                  if compaction:
+                      log["compaction"] = True
+                  return _http_block(dialect, family, model, reason, streamed, bool(error_client), request_id, verdict)
 
               try:
                   payload = {k: v for k, v in check_body(dialect, family, body).items() if k != "user"}
@@ -2222,8 +2326,8 @@ Resources:
                   items = conversation_items(payload)
                   block, reason = check(payload, headers, log,
                                         (recheck_headers, lambda: recheck_body(items, ident["user"], session),
-                                         lambda: visible_text(items)))
-                  if client and (log.get("recheck") or log.get("decision") == "pass-quota-probe"):
+                                         lambda: visible_text(items), lambda: newest_body(items, ident["user"], session)))
+                  if error_client and (log.get("recheck") or log.get("decision") == "pass-quota-probe"):
                       _remember_zero_event(request_id)
                   if block:
                       return blocked(reason)
@@ -2283,12 +2387,14 @@ Resources:
               block, reason = check(payload, {**headers, "X-Straiker-Phase": "response-sync"}, log,
                                     (recheck_headers, lambda: recheck_body(items, ident["user"], session, reply),
                                      lambda: visible_text(list(items) + list(reply))))
-              if block and client and log.get("policy_block") and not log.get("recheck") and (
-                      _was_zero_event(request_id) or not log.get("events_replayed")):
-                  # The answer to a prompt Straiker recorded nothing for (a compaction, a title): the client
-                  # would keep a reply as that answer, so a block on it is an error even when it was scored.
-                  # The REQUEST invocation's own note says so when this container ran it; otherwise the
-                  # answer's reply does: none of the prompt's events were replayed, so none was recorded.
+              noted = _was_zero_event(request_id)
+              if block and error_client and log.get("policy_block") and not log.get("recheck") and (
+                      noted or (log.get("events_replayed") == 0 and not FAIL_OPEN)):
+                  # The answer to a prompt Straiker recorded nothing for (a compaction, a suggestion): the
+                  # client would keep a reply as that answer, so a block on it is an error even when it was
+                  # scored. The REQUEST invocation's note says so when this container ran it; otherwise the
+                  # answer's reply does: none of the prompt's events were replayed, so none was recorded
+                  # (with FailOpen, a prompt let through unchecked would look the same, so not then).
                   log.update(policy_block=False, prompt_zero_event=True)
               return blocked(reason, streamed) if block else passthrough
 
@@ -2337,10 +2443,8 @@ Resources:
                   request = httpev.get("gatewayRequest") if isinstance(httpev.get("gatewayRequest"), dict) else {}
                   dialect, model, stream, _ = dialect_of(str(request.get("path") or ""), {})
                   dialect = dialect if dialect not in (None, "count_tokens") else "anthropic"
-                  try:  # a coding agent gets an error it will not keep as the model's answer
-                      headers = request.get("headers") or {}
-                      body = _json_body(_decode(request.get("body"), _header(headers, "content-encoding")))
-                      coding = bool(_coding_client(headers, dialect, body if isinstance(body, dict) else {})[0])
+                  try:  # a coding agent (by its User-Agent) gets an error it will not keep as the model's answer
+                      coding = bool(_ua_client(request.get("headers") or {}))
                   except Exception:
                       coding = False
                   return _http_block(dialect, None, model, reason, stream, coding, request_id, policy_block=False)
@@ -2515,9 +2619,10 @@ Resources:
           still uses the role.
 
           Deleting detaches the interceptor from every gateway first, then the invoke policy from every role
-          it is attached to, including the role of a gateway deleted before the stack. A gateway that is
-          FAILED, or still UPDATING when the time runs out, is reported in the log and skipped, so the
-          stack can still be deleted.
+          it is attached to, including the role of a gateway deleted before the stack. A FAILED gateway is
+          detached too; one still UPDATING when the time runs out is reported in the log and skipped, so the
+          stack can still be deleted. If AgentCore refuses the update that detaches a gateway, the delete
+          fails and names it, rather than leave the gateway calling a deleted function.
 
           Gateways are changed together: every gateway is read, then written, then waited on as a group,
           so a stack covers dozens of gateways within the custom resource's time. Throttling, server and
@@ -2654,8 +2759,9 @@ Resources:
 
 
           def retryable(error) -> bool:
-              """Throttling, a server error or a network error: worth another try."""
-              return isinstance(error, RuntimeError) and bool(re.search(r"HTTP (429|5\d\d)\b|network error", str(error)))
+              """Throttling, a conflicting update in progress, a server error or a network error: worth
+              another try."""
+              return isinstance(error, RuntimeError) and bool(re.search(r"HTTP (409|429|5\d\d)\b|network error", str(error)))
 
 
           def backoff(attempt: int) -> float:
@@ -2882,9 +2988,10 @@ Resources:
 
 
           def delete_skip(gid, error) -> bool:
-              """On stack delete, the gateways passed over: deleted, FAILED or never READY in time, or one
-              whose update is refused as invalid. Never a throttled one: that is retried, then fails."""
-              return gone(error) or isinstance(error, Stuck) or bool(re.search(r"HTTP (400|409)\b", str(error)))
+              """On stack delete, the gateways passed over: deleted, or never READY in time. Never one that
+              was throttled (retried, then the delete fails), nor one whose update AgentCore refuses: that
+              gateway would keep calling a deleted function, so the delete fails and names it."""
+              return gone(error) or (isinstance(error, Stuck) and "is FAILED" not in str(error))
 
 
           def handle(event, api, region, deadline):
