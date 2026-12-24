@@ -337,9 +337,11 @@ Resources:
           import posixpath
           import re
           import struct
+          import threading
           import time
           import urllib.parse
           import zlib
+          from concurrent.futures import ThreadPoolExecutor
 
           OUT_VERSION = "1.0"
 
@@ -399,9 +401,16 @@ Resources:
               NAME_BY_CLIENT = {}
 
           _key: dict = {}
-          _conn: http.client.HTTPConnection | None = None
-          # The deadline (time.monotonic()) for this invocation's Straiker work, set by lambda_handler.
-          _budget: dict = {"deadline": None}
+          # Each thread's own kept-alive connection to Straiker: the handler's thread keeps one across
+          # invocations; a thread checking a batch at the same time (see in_parallel) opens its own.
+          _tls = threading.local()
+          # The deadline (time.monotonic()) for this invocation's Straiker work, set by lambda_handler, and
+          # the latest it may be moved to (a second before the function's own timeout).
+          _budget: dict = {"deadline": None, "cap": None}
+          _budget_lock = threading.Lock()
+          # Checks sent at the same time still contend for Straiker: a batch of N gets this much more time for
+          # each check after the first (see in_parallel), never past the cap.
+          EXTRA_PER_PARALLEL_CHECK_S = 1.0
 
 
           class Unreadable(Exception):
@@ -466,7 +475,6 @@ Resources:
               """POST to Straiker over one kept-alive connection, within the invocation's one deadline
               (every socket operation gets only the time left, so a slow trickle cannot stretch it).
               Raises Unavailable, Refused or Unreadable (a body that cannot be serialized)."""
-              global _conn
               deadline = _budget.get("deadline") or (time.monotonic() + TIMEOUT_S)
               try:
                   data = json.dumps(payload, separators=(",", ":")).encode()
@@ -476,18 +484,19 @@ Resources:
               hdrs = {k: _header_value(v) for k, v in
                       {"Authorization": "Bearer " + _api_key(), "Content-Type": "application/json", **headers}.items()}
               for attempt in (1, 2):
-                  reused = _conn is not None
+                  conn = getattr(_tls, "conn", None)
+                  reused = conn is not None
                   try:
-                      if _conn is None:
+                      if conn is None:
                           cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-                          _conn = cls(url.hostname, url.port, timeout=_remaining(deadline))
-                      _conn.timeout = _remaining(deadline)
-                      if _conn.sock is not None:
-                          _conn.sock.settimeout(_conn.timeout)
-                      _conn.request("POST", url.path or "/", body=data, headers=hdrs)
-                      sock = _conn.sock  # the response may take the socket over (Connection: close)
+                          conn = _tls.conn = cls(url.hostname, url.port, timeout=_remaining(deadline))
+                      conn.timeout = _remaining(deadline)
+                      if conn.sock is not None:
+                          conn.sock.settimeout(conn.timeout)
+                      conn.request("POST", url.path or "/", body=data, headers=hdrs)
+                      sock = conn.sock  # the response may take the socket over (Connection: close)
                       sock.settimeout(_remaining(deadline))
-                      resp = _conn.getresponse()
+                      resp = conn.getresponse()
                       chunks = []
                       while not resp.isclosed():  # the response closes itself once its body is read
                           sock.settimeout(_remaining(deadline))
@@ -499,9 +508,9 @@ Resources:
                   except (http.client.HTTPException, OSError, Unavailable) as exc:
                       # A kept-alive connection the server has closed fails on first use: retry that
                       # once on a new connection. Never retry a timeout, which would only wait longer.
-                      if _conn is not None:
-                          _conn.close()
-                      _conn = None
+                      if getattr(_tls, "conn", None) is not None:
+                          _tls.conn.close()
+                      _tls.conn = None
                       timed_out = isinstance(exc, (TimeoutError, Unavailable))
                       if attempt == 2 or not reused or timed_out:
                           raise exc if isinstance(exc, Unavailable) else Unavailable("%s: %s" % (type(exc).__name__, str(exc)[:120]))
@@ -515,6 +524,40 @@ Resources:
                       raise Unavailable("Straiker answered HTTP %d" % resp.status)
                   raise Refused("Straiker answered HTTP %d" % resp.status)
               raise Unavailable("unreachable")
+
+
+          def _close_thread_connection() -> None:
+              conn = getattr(_tls, "conn", None)
+              if conn is not None:
+                  conn.close()
+              _tls.conn = None
+
+
+          def in_parallel(calls: list) -> list:
+              """Run independent Straiker checks at the same time, each in a thread of its own with a connection
+              of its own, and return their results in order. A batch of N gets EXTRA_PER_PARALLEL_CHECK_S more
+              for each check after the first, so checks that contend for Straiker are not stopped by a deadline
+              sized for one, never past a second before the function's timeout. One check runs on the caller's
+              thread and connection."""
+              if len(calls) <= 1:
+                  return [c() for c in calls]
+              with _budget_lock:
+                  if _budget.get("deadline") is not None:
+                      moved = _budget["deadline"] + EXTRA_PER_PARALLEL_CHECK_S * (len(calls) - 1)
+                      _budget["deadline"] = min(moved, _budget["cap"]) if _budget.get("cap") is not None else moved
+              try:
+                  _api_key()  # read (or re-read) the key once, not in every thread
+              except Exception:
+                  pass  # each check reports it
+
+              def run(call):
+                  try:
+                      return call()
+                  finally:
+                      _close_thread_connection()
+
+              with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+                  return [f.result() for f in [pool.submit(run, c) for c in calls]]
 
 
           def _word(value):
@@ -646,30 +689,47 @@ Resources:
 
 
           def _recheck(bodies: list, headers: dict, log: dict) -> tuple[bool, str]:
-              """Check the call again in each body in turn, until one blocks. The first body is the call
-              itself (the conversation, or the newest message whole): it must be read, or the call is
-              stopped. The others check parts of it on their own, so only their verdicts count."""
+              """Check the call again in each body, all at the same time (see in_parallel). The first body is
+              the call itself (the conversation, or the newest message whole): it must be read, or the call is
+              stopped. The others check parts of it on their own, so only their verdicts count. A verdict that
+              blocks wins, then any other block (an outage with FailOpen=false, a refused key), then a first
+              body that recorded nothing, then a pass FailOpen or AllowUnreadable allowed."""
               log["recheck"] = True
               if len(bodies) > 1:
                   log["recheck_count"] = len(bodies)
-              for i, body in enumerate(bodies):
-                  spent = log.get("recheck_straiker_ms", 0)
-                  asked = _ask(body, headers, log, "recheck_")
-                  log["straiker_ms"] = log.get("straiker_ms", 0) + log.get("recheck_straiker_ms", 0) - spent
-                  if asked[0] == "decided":
-                      return asked[1], asked[2]
-                  _, block, reason, answer = asked
-                  _record(log, answer, block, "recheck_")
-                  if block:
+              logs = [log] if len(bodies) == 1 else [{} for _ in bodies]
+              t0 = time.monotonic()
+              asked = in_parallel([(lambda b=b, lg=lg: _ask(b, headers, lg, "recheck_")) for b, lg in zip(bodies, logs)])
+              log["straiker_ms"] = log.get("straiker_ms", 0) + round((time.monotonic() - t0) * 1000)
+
+              def adopt(i):  # body i's outcome into the call's log
+                  if logs[i] is not log:
+                      log.update({k: v for k, v in logs[i].items() if k != "recheck_straiker_ms"})
+
+              for i, a in enumerate(asked):
+                  if a[0] == "verdict" and a[1]:
+                      _record(log, a[3], True, "recheck_")
                       log["decision"] = "block"
                       if len(bodies) > 1:
                           log["recheck_blocked_by_body"] = i + 1
-                      return True, reason or DEFAULT_BLOCK_TEXT
-                  if i == 0 and not any(_events(answer)):
-                      # The interceptor read the call, and Straiker scored nothing in it: always stopped,
-                      # whatever AllowUnreadable says (that setting is for traffic the interceptor cannot read).
-                      log.update(decision="block-unscored", error="no events on the call or its re-check")
-                      return True, UNSCORED_TEXT
+                      return True, a[2] or DEFAULT_BLOCK_TEXT
+              for i, a in enumerate(asked):
+                  if a[0] == "decided" and a[1]:
+                      adopt(i)
+                      return True, a[2]
+              first = asked[0]
+              if first[0] == "verdict" and not any(_events(first[3])):
+                  # The interceptor read the call, and Straiker scored nothing in it: always stopped, whatever
+                  # AllowUnreadable says (that setting is for traffic the interceptor cannot read).
+                  _record(log, first[3], False, "recheck_")
+                  log.update(decision="block-unscored", error="no events on the call or its re-check")
+                  return True, UNSCORED_TEXT
+              for i, a in enumerate(asked):
+                  if a[0] == "decided":
+                      adopt(i)
+                      return False, ""
+              for a in asked:
+                  _record(log, a[3], False, "recheck_")
               log["decision"] = "allow"
               return False, ""
 
@@ -893,6 +953,15 @@ Resources:
 
 
           REMINDER_TAG = "<system-reminder"  # how Claude Code marks the context it adds to a user message
+          # A part that is Claude Code's added context: wholly wrapped in its tag, once or more, nothing else.
+          _WRAPPED = re.compile(r"\A(?:\s*<system-reminder>.*?</system-reminder>)+\s*\Z", re.S)
+
+
+          def added_context(text: str) -> bool:
+              """True for a part that is entirely wrapped in Claude Code's <system-reminder> tag (one or more
+              wrapped blocks and nothing outside them), as every part Claude Code adds is. A part that only
+              starts with the tag, or has text after it, is the caller's."""
+              return bool(_WRAPPED.match(text))
 
 
           def _skill_call_ids(items) -> set:
@@ -910,11 +979,11 @@ Resources:
 
 
           def split_parts(texts: list) -> tuple[list, list]:
-              """(added context, the caller's own parts) of a user message's text parts. Parts that start
-              with Claude Code's <system-reminder tag are the client's added context, except the last part:
-              Claude Code puts its added context before the typed prompt, never after it."""
-              context = [t for t in texts[:-1] if t.startswith(REMINDER_TAG)]
-              own = [t for t in texts[:-1] if not t.startswith(REMINDER_TAG)] + texts[-1:]
+              """(added context, the caller's own parts) of a user message's text parts. Parts wholly wrapped
+              in Claude Code's <system-reminder> tag are the client's added context (see added_context), except
+              the last part: Claude Code puts its added context before the typed prompt, never after it."""
+              context = [t for t in texts[:-1] if added_context(t)]
+              own = [t for t in texts[:-1] if not added_context(t)] + texts[-1:]
               return context, own
 
 
@@ -970,7 +1039,7 @@ Resources:
               texts, blocks = newest
               skills = _skill_call_ids(items)
               reasons = (any(t.startswith(_CLIENT_PREFIXES) for t in texts) or texts[-1].startswith(REMINDER_TAG)
-                         or (coding and (sum(1 for t in texts if not t.startswith(REMINDER_TAG)) > 1
+                         or (coding and (len(split_parts(texts)[1]) > 1
                                          or any(b["type"] == "tool_result" and b["tool_use_id"] in skills for b in blocks))))
               if not reasons:
                   return []
@@ -1425,35 +1494,51 @@ Resources:
               headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": ident["session"]}
               result_headers = {**headers, "X-Straiker-Phase": "response-sync"}
 
-              def turn_check(turn, hdrs):
-                  return check(turn, hdrs, log, (headers, lambda: recheck_body(turn["messages"], ident["user"], ident["session"]),
-                                                 lambda: visible_text(turn["messages"])))
+              def turn_check(turn, hdrs, lg=None):
+                  return check(turn, hdrs, log if lg is None else lg,
+                               (headers, lambda: recheck_body(turn["messages"], ident["user"], ident["session"]),
+                                lambda: visible_text(turn["messages"])))
 
               def result_check(result):
-                  # Every character the client will receive is checked: a long result in windows, one check
-                  # each, until one blocks. A result too long for that is unreadable (AllowUnreadable decides).
+                  # Every character the client will receive is sent for checking: a long result in windows,
+                  # all checked at the same time (see in_parallel). A result too long for that is unreadable
+                  # (AllowUnreadable decides).
                   windows = result_windows(result)
                   if windows is None:
                       return unreadable(log, "a tool result too long to check in %d windows" % MAX_RESULT_WINDOWS)
-                  if len(windows) > 1:
-                      log["result_windows"] = len(windows)
-                  detected, controls = [], []  # detections in any window, so a later window's record cannot hide them
-                  for i, blocks in enumerate(windows):
-                      block, reason = turn_check(_mcp_turn(rpc, ident, request_id, blocks, result.get("isError"), i),
-                                                 result_headers)
-                      if block:
-                          if len(windows) > 1:
-                              log["blocked_window"] = i + 1
-                          return block, reason
-                      if len(windows) > 1 and log.get("decision") == "fail-open":
-                          # FailOpen covers Straiker being unavailable, not a result too long to check in
-                          # time: a long result some window of which got no verdict is unreadable.
-                          return unreadable(log, "window %d of a long tool result got no verdict" % (i + 1))
-                      if "detect" in (log.get("action"), log.get("recheck_action")):
+                  if len(windows) == 1:
+                      return turn_check(_mcp_turn(rpc, ident, request_id, windows[0], result.get("isError")), result_headers)
+                  log["result_windows"] = len(windows)
+                  logs = [dict(log) for _ in windows]  # each window's check writes a log of its own
+                  t0 = time.monotonic()
+                  outcomes = in_parallel([
+                      (lambda i=i, blocks=blocks: turn_check(_mcp_turn(rpc, ident, request_id, blocks, result.get("isError"), i),
+                                                             result_headers, logs[i]))
+                      for i, blocks in enumerate(windows)])
+                  took = round((time.monotonic() - t0) * 1000)
+                  # A verdict that blocks wins over any other block (an outage, a refused key), and any block
+                  # over a pass; the earliest window of each kind is the one recorded.
+                  blocked = ([i for i, (b, _) in enumerate(outcomes) if b and logs[i].get("policy_block")]
+                             or [i for i, (b, _) in enumerate(outcomes) if b])
+                  chosen = blocked[0] if blocked else len(windows) - 1
+                  log.update({k: v for k, v in logs[chosen].items() if k != "straiker_ms"})
+                  log["straiker_ms"] = log.get("straiker_ms", 0) + took  # the windows ran at the same time
+                  if blocked:
+                      log["blocked_window"] = chosen + 1
+                      return outcomes[chosen]
+                  unanswered = [i for i in range(len(windows)) if logs[i].get("decision") == "fail-open"]
+                  if unanswered:
+                      # FailOpen covers Straiker being unavailable, not a result too long to check in time:
+                      # a long result some window of which got no verdict is unreadable.
+                      log.update({k: v for k, v in logs[unanswered[0]].items() if k != "straiker_ms"})
+                      return unreadable(log, "window %d of a long tool result got no verdict" % (unanswered[0] + 1))
+                  detected, controls = [], []  # detections in any window, so the window recorded cannot hide them
+                  for i, lg in enumerate(logs):
+                      if "detect" in (lg.get("action"), lg.get("recheck_action")):
                           detected.append(i + 1)
-                          controls += [c for c in (log.get("controls") or []) + (log.get("recheck_controls") or [])
+                          controls += [c for c in (lg.get("controls") or []) + (lg.get("recheck_controls") or [])
                                        if c not in controls]
-                  if detected and len(windows) > 1:
+                  if detected:
                       log.update(action="detect", controls=controls, detected_windows=detected)
                   return False, ""
 
@@ -2762,12 +2847,13 @@ Resources:
               t0 = time.time()
               # One deadline for this invocation's Straiker work, the key read and any re-check included,
               # and always a second short of the function's own timeout.
-              deadline = time.monotonic() + TIMEOUT_S
+              deadline, cap = time.monotonic() + TIMEOUT_S, None
               try:
-                  deadline = min(deadline, time.monotonic() + context.get_remaining_time_in_millis() / 1000.0 - 1.0)
+                  cap = time.monotonic() + context.get_remaining_time_in_millis() / 1000.0 - 1.0
+                  deadline = min(deadline, cap)
               except Exception:
                   pass
-              _budget["deadline"] = deadline
+              _budget.update(deadline=deadline, cap=cap)
               custom = _context_custom(context)
               gateway_arn, request_id = custom.get("GATEWAY_ARN"), custom.get("REQUEST_ID")
               gateway_id = (gateway_arn or "unknown").rsplit("/", 1)[-1]
@@ -2915,20 +3001,26 @@ Resources:
           still uses the role.
 
           Deleting detaches the interceptor from every gateway first, then the invoke policy from every role
-          it is attached to, including the role of a gateway deleted before the stack. A FAILED gateway is
-          detached too; one still UPDATING when the time runs out is reported in the log and skipped, so the
-          stack can still be deleted. If AgentCore refuses the update that detaches a gateway, the delete
-          fails and names it, rather than leave the gateway calling a deleted function.
+          it is attached to, including the role of a gateway deleted before the stack. A FAILED or
+          UPDATE_UNSUCCESSFUL gateway is detached too. If a gateway cannot be detached (AgentCore refuses the
+          update, or the gateway is still UPDATING when the time runs out), the delete fails and names it,
+          after detaching the others and before taking the invoke policy off any role: the stack, its
+          function and its log stay, so no gateway is left calling a deleted function, and deleting the stack
+          again finishes the job once the gateway can be changed.
 
           Gateways are changed together: every gateway is read, then written, then waited on as a group,
           so a stack covers dozens of gateways within the custom resource's time. Throttling, server and
-          network errors are retried with backoff on every call.
+          network errors are retried with backoff on every call, and every retried write is built again from
+          a fresh read, so a change someone else made in the meantime is kept.
 
-          The same function also answers a lookup resource (Action: Lookup) that returns the named
-          gateways' service roles, so the stack can allow iam:PassRole on exactly those roles.
+          The same function also answers lookup resources (Action: Lookup) that return the named gateways'
+          ARNs or their service roles (Returns: GatewayArns or RoleArns), so the stack can allow
+          UpdateGateway and iam:PassRole on exactly those. Each answer is one custom resource response, which
+          CloudFormation caps at 4,096 bytes; an answer that would not fit fails with the limit and the number
+          of gateways that would.
 
           Resource properties: InterceptorArn, InvokePolicyArn, GatewayIdentifiers (gateway ids), Region;
-          or Action: Lookup and GatewayIdentifiers.
+          or Action: Lookup, Returns and GatewayIdentifiers.
           """
           import json
           import re
@@ -3097,7 +3189,11 @@ Resources:
           PERMISSION_RETRIES = 24
 
 
-          def _put(api, gid, body, deadline):
+          def _put(api, gid, body, deadline, reread=None):
+              """Write body, retrying a denied (a permission not yet applied) or throttled write. UpdateGateway
+              replaces the whole configuration, so before each retry the body is built again from a fresh read
+              (reread() returns None when the gateway is already as wanted); a change someone else made to the
+              gateway while this one waited is kept, never overwritten with what was read before."""
               denied = throttled = 0
               while True:
                   try:
@@ -3112,6 +3208,10 @@ Resources:
                           throttled += 1
                       else:
                           raise
+                  if reread is not None:
+                      body = reread()
+                      if body is None:
+                          return None
 
 
           def apply(api, gids, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=(), skip=None, changed=None,
@@ -3123,7 +3223,9 @@ Resources:
               delete); `changed` collects the gateways written so far, so a caller can undo them."""
               skip = skip or (lambda gid, error: False)
               changed = [] if changed is None else changed
-              accept = ("READY",) if attach else ("READY", "FAILED")
+              # A detach is tried on a gateway whose last update failed too: it must stop calling a function
+              # that is about to be deleted.
+              accept = ("READY",) if attach else ("READY", "FAILED", "UPDATE_UNSUCCESSFUL")
               plans, roles = [], set()
               # Read every gateway, waiting for those not READY as a group, and keep time in hand for the
               # writes, so one stuck gateway cannot use up the time the others need.
@@ -3150,12 +3252,31 @@ Resources:
                   pending = waiting
                   if pending:
                       time.sleep(5)
-              for gid in [g for g in gids if g in ready]:
-                  gateway = ready[gid]
-                  role = gateway.get("roleArn")
+              def planned(gid, gateway):
                   current = gateway.get("interceptorConfigurations") or []
                   wanted = (with_interceptor(current, interceptor_arn, gid) if attach
                             else without_interceptor(current, interceptor_arn))
+                  return current, wanted
+
+              def body_for(gateway, wanted):
+                  body = writable(gateway)
+                  if wanted:
+                      body["interceptorConfigurations"] = wanted
+                  else:
+                      body.pop("interceptorConfigurations", None)
+                  return body
+
+              def reread(gid):
+                  def build():
+                      gateway = with_retries(api.get, deadline, gid)
+                      current, wanted = planned(gid, gateway)
+                      return None if wanted == current else body_for(gateway, wanted)
+                  return build
+
+              for gid in [g for g in gids if g in ready]:
+                  gateway = ready[gid]
+                  role = gateway.get("roleArn")
+                  current, wanted = planned(gid, gateway)
                   plans.append((gid, gateway, role, current, wanted))
               if attach and policy_arn:
                   for _, _, role, _, _ in plans:
@@ -3169,13 +3290,8 @@ Resources:
                   if wanted == current:
                       done.append(gid)
                       continue
-                  body = writable(gateway)
-                  if wanted:
-                      body["interceptorConfigurations"] = wanted
-                  else:
-                      body.pop("interceptorConfigurations", None)
                   try:
-                      _put(api, gid, body, deadline)
+                      _put(api, gid, body_for(gateway, wanted), deadline, reread(gid))
                   except RuntimeError as e:
                       if not attach and skip(gid, e):
                           if warnings is not None and not gone(e):
@@ -3212,12 +3328,36 @@ Resources:
               return role
 
 
-          def respond(event, context, status, data=None, reason=None):
-              body = json.dumps({
+          # CloudFormation's limit on a custom resource's whole response body.
+          MAX_RESPONSE_BYTES = 4096
+
+
+          def response_body(event, context, status, data=None, reason=None) -> bytes:
+              return json.dumps({
                   "Status": status, "Reason": (reason or "See CloudWatch log stream %s" % context.log_stream_name)[:3500],
                   "PhysicalResourceId": event.get("PhysicalResourceId") or "straiker-agentcore-attach-%s" % event["LogicalResourceId"],
                   "StackId": event["StackId"], "RequestId": event["RequestId"],
                   "LogicalResourceId": event["LogicalResourceId"], "Data": data or {}}).encode()
+
+
+          def oversized(event, context, data) -> str | None:
+              """Why a response would not fit CloudFormation's 4,096-byte limit, with the number of gateways
+              that would; None when it fits."""
+              size = len(response_body(event, context, "SUCCESS", data))
+              if size <= MAX_RESPONSE_BYTES:
+                  return None
+              named = len(ids(event.get("ResourceProperties") or {}, ""))
+              listed = max(1, max(len(str(v).split(",")) for v in data.values()) if data else 1)
+              per = (size - len(response_body(event, context, "SUCCESS", {k: "" for k in data}))) / float(listed)
+              fit = int((MAX_RESPONSE_BYTES - (size - per * listed)) // per) if per else 0
+              return ("The %s answer for %d gateways is %d bytes, over CloudFormation's limit of %d bytes for a custom "
+                      "resource response; about %d gateways like these fit. Name fewer gateways in this stack and put "
+                      "the rest in another stack." % (event.get("LogicalResourceId", "lookup"), named, size,
+                                                      MAX_RESPONSE_BYTES, fit))
+
+
+          def respond(event, context, status, data=None, reason=None):
+              body = response_body(event, context, status, data, reason)
               req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
                                            headers={"Content-Type": "", "Content-Length": str(len(body))})
               urllib.request.urlopen(req, timeout=30).read()
@@ -3255,13 +3395,22 @@ Resources:
                       "RoleArns": "arn:%s:iam::%s:role/none-deleted" % (partition, account)}
 
 
+          LOOKUP_RETURNS = ("GatewayArns", "RoleArns")
+
+
           def lookup(event, api, region, rolling_back=False, deadline=None):
               """The ARNs and service roles of the named gateways that exist, for the stack to scope
-              UpdateGateway and iam:PassRole to. An update covers the previous list too, so gateways
-              being removed can still be detached. A gateway deleted since the last update (or any
-              gateway, during a rollback) is passed over; a new name that does not exist is an error."""
+              UpdateGateway and iam:PassRole to: the list named by the Returns property (GatewayArns or
+              RoleArns, each in a resource of its own so each fits a response), or both when it is absent.
+              An update covers the previous list too, so gateways being removed can still be detached. A
+              gateway deleted since the last update (or any gateway, during a rollback) is passed over; a
+              new name that does not exist is an error."""
+              props = event.get("ResourceProperties") or {}
+              returns = [props["Returns"]] if props.get("Returns") else list(LOOKUP_RETURNS)
+              if any(r not in LOOKUP_RETURNS for r in returns):
+                  raise ValueError("Returns must be one of %s" % ", ".join(LOOKUP_RETURNS))
               if event["RequestType"] == "Delete":
-                  return {"GatewayArns": "", "RoleArns": ""}
+                  return {r: "" for r in returns}
               wanted = ids(event.get("ResourceProperties") or {}, region)
               old = ids(event.get("OldResourceProperties") or {}, region) if event["RequestType"] == "Update" else []
               wanted += [g for g in old if g not in wanted]
@@ -3279,15 +3428,18 @@ Resources:
                   if g.get("roleArn") and g["roleArn"] not in roles:
                       roles.append(g["roleArn"])
               if not gateways:
-                  return _placeholders(event, region)
-              return {"GatewayArns": ",".join(gateways), "RoleArns": ",".join(roles) or _placeholders(event, region)["RoleArns"]}
+                  out = _placeholders(event, region)
+              else:
+                  out = {"GatewayArns": ",".join(gateways), "RoleArns": ",".join(roles) or _placeholders(event, region)["RoleArns"]}
+              return {r: out[r] for r in returns}
 
 
           def delete_skip(gid, error) -> bool:
-              """On stack delete, the gateways passed over: deleted, or never READY in time. Never one that
-              was throttled (retried, then the delete fails), nor one whose update AgentCore refuses: that
-              gateway would keep calling a deleted function, so the delete fails and names it."""
-              return gone(error) or (isinstance(error, Stuck) and "is FAILED" not in str(error))
+              """On stack delete, the gateways passed over without failing it: only those deleted already.
+              Never one that was throttled (retried, then the delete fails), one whose update AgentCore
+              refuses, or one still UPDATING when the time runs out: each would keep calling a deleted
+              function, so the delete fails and names it (see handle)."""
+              return gone(error)
 
 
           def handle(event, api, region, deadline):
@@ -3297,17 +3449,31 @@ Resources:
                   return lookup(event, api, region, kind == "Update" and api.rolling_back(event.get("StackId")), deadline)
               arn, policy = props["InterceptorArn"], props.get("InvokePolicyArn")
               if kind == "Delete":
-                  # Interceptors first, while every gateway can still call its interceptor; then the
-                  # invoke policy, from every role it is on, so the policy itself can be deleted. A gateway
-                  # deleted, FAILED or stuck is passed over, and named in the log.
-                  warnings = []
-                  apply(api, ids(props, region), arn, False, deadline, None, skip=delete_skip, warnings=warnings)
+                  # Interceptors first, while every gateway can still call its interceptor; then the invoke
+                  # policy, from every role it is on, so the policy itself can be deleted. A gateway already
+                  # deleted is passed over. One still UPDATING when the time runs out fails the delete, after
+                  # the others are detached and before the policy comes off any role: the stack, its function
+                  # and this log are kept, so the gateway keeps a working interceptor until it can be changed
+                  # and the stack is deleted again.
+                  stuck = []
+
+                  def skip(gid, error):
+                      if isinstance(error, Stuck):
+                          stuck.append(str(error))
+                          return True
+                      return delete_skip(gid, error)
+
+                  apply(api, ids(props, region), arn, False, deadline, None, skip=skip)
+                  if stuck:
+                      for s_ in stuck:
+                          print("not detached: %s" % s_)
+                      raise RuntimeError("Not detached, so the stack and its interceptor are kept: %s. Delete the stack again "
+                                         "once the gateway is READY, or remove the interceptor from it first."
+                                         % "; ".join(stuck)[:2500])
                   if policy:
                       for role in api.policy_roles(policy):
                           api.detach_policy(role, policy)
-                  for w in warnings:
-                      print("not detached: %s" % w)
-                  return dict({"AttachedGatewayIds": ""}, **({"Warnings": "; ".join(warnings)[:2000]} if warnings else {}))
+                  return {"AttachedGatewayIds": ""}
               new = ids(props, region)
               if not new:
                   raise ValueError("GatewayIdentifiers is empty: name at least one AgentCore gateway")
@@ -3339,6 +3505,9 @@ Resources:
               deadline = time.time() + min(WAIT_S, context.get_remaining_time_in_millis() / 1000.0 - 30)
               try:
                   data = handle(event, Api(region), region, deadline)
+                  too_big = oversized(event, context, data)
+                  if too_big:
+                      raise RuntimeError(too_big)
                   respond(event, context, "SUCCESS", data)
               except Exception as exc:  # report every failure to CloudFormation, never leave it waiting
                   print("attach failed: %s: %s" % (type(exc).__name__, exc))
@@ -3347,12 +3516,24 @@ Resources:
         - Key: straiker:integration
           Value: agentcore-gateway
 
-  # The named gateways' ARNs and service roles, so the next policy allows changing exactly those.
+  # The named gateways' ARNs, and in the next resource their service roles, so the policy after them
+  # allows changing exactly those. Two resources, because CloudFormation caps each custom resource
+  # response at 4,096 bytes; a list that would not fit fails here, before anything is changed.
   StraikerGatewayLookup:
     Type: Custom::StraikerAgentCoreGateways
     Properties:
       ServiceToken: !GetAtt StraikerAttachFunction.Arn
       Action: Lookup
+      Returns: GatewayArns
+      GatewayIdentifiers: !Ref GatewayIdentifiers
+      Region: !Ref AWS::Region
+
+  StraikerGatewayRoleLookup:
+    Type: Custom::StraikerAgentCoreGateways
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      Action: Lookup
+      Returns: RoleArns
       GatewayIdentifiers: !Ref GatewayIdentifiers
       Region: !Ref AWS::Region
 
@@ -3373,7 +3554,7 @@ Resources:
           - Sid: PassTheirServiceRoles
             Effect: Allow
             Action: iam:PassRole
-            Resource: !Split [",", !GetAtt StraikerGatewayLookup.RoleArns]
+            Resource: !Split [",", !GetAtt StraikerGatewayRoleLookup.RoleArns]
             Condition:
               StringEquals:
                 iam:PassedToService: bedrock-agentcore.amazonaws.com
