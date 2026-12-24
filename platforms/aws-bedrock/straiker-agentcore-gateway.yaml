@@ -182,7 +182,9 @@ Resources:
   StraikerInterceptorRole:
     Type: AWS::IAM::Role
     Properties:
-      Description: Runs the Straiker AgentCore Gateway interceptor. Writes its logs and reads the Straiker key.
+      Description: >-
+        Runs the Straiker AgentCore Gateway interceptor. Writes its logs, reads the Straiker key, and
+        reads which inbound authorizer each gateway has.
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -209,6 +211,12 @@ Resources:
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
                 Resource: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+              # A bearer token's claims name the user only on a gateway whose CUSTOM_JWT authorizer
+              # verified it; the interceptor reads each calling gateway's authorizer type.
+              - Sid: ReadGatewayAuthorizer
+                Effect: Allow
+                Action: bedrock-agentcore:GetGateway
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*"
               - !If
                 - UseExistingSecret
                 - Sid: StraikerKeyDecrypt
@@ -310,7 +318,11 @@ Resources:
             RESULT_SCAN                  "pair" (default) or "single", see the README
             STRIP_METADATA               "true": drop `metadata` from Anthropic Messages bodies after
                                          the check (Bedrock rejects Claude Code's metadata.user_id)
-            MAX_RESULT_CHARS             tool-result text sent to Straiker, default 100000
+            MAX_RESULT_CHARS             tool-result text sent to Straiker in one check, default 40000; a
+                                         longer result is checked in overlapping windows of this size
+            MAX_RESULT_WINDOWS           the most windows one result is checked in, default 8; a longer
+                                         result, or one whose windows do not all get a verdict, is
+                                         unreadable (ALLOW_UNREADABLE decides, not FAIL_OPEN)
             METRIC_NAMESPACE             CloudWatch namespace for the metrics, default Straiker/AgentCoreGateway
           """
           from __future__ import annotations
@@ -352,7 +364,8 @@ Resources:
 
           DETECT_URL = os.environ.get("STRAIKER_DETECT_URL", "https://api.prod.straiker.ai/api/v3/detect")
           TIMEOUT_S = _int_env("STRAIKER_TIMEOUT_MS", 8000, 1000, 12000) / 1000.0
-          MAX_RESULT_CHARS = _int_env("MAX_RESULT_CHARS", 100000, 1000, 2000000)
+          MAX_RESULT_CHARS = _int_env("MAX_RESULT_CHARS", 40000, 1000, 2000000)
+          MAX_RESULT_WINDOWS = _int_env("MAX_RESULT_WINDOWS", 8, 1, 100)
           NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Straiker/AgentCoreGateway")
           FUNCTION_NAME = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "local")
           FAIL_OPEN = _flag("FAIL_OPEN")
@@ -594,11 +607,13 @@ Resources:
           def check(payload: dict, headers: dict, log: dict, recheck=None) -> tuple[bool, str]:
               """Send one call to Straiker. Returns (block, reason).
 
-              recheck, when given, is (headers, build, text[, newest]): build() returns the call as a plain
-              conversation (see recheck_body), or None when it has no text; text() is the call's visible
-              text; newest(), if given, returns the newest prompt alone when it starts as a coding agent's
-              own internal prompt (see newest_body), or None. The re-check runs when the reply reports no
-              events, and the newest prompt's when the call was scored but its newest prompt starts so.
+              recheck, when given, is (headers, build, text[, newest[, parts]]): build() returns the call as a
+              plain conversation (see recheck_body), or None when it has no text; text() is the call's visible
+              text; newest(), if given, returns the bodies the newest user message is checked again in when
+              its text may not have been read as the prompt (see newest_bodies), or []; parts(), if given,
+              returns the newest user message's own parts one by one when it has more than one (see
+              part_bodies), checked after the conversation. The re-check runs when the reply reports no
+              events, and the newest message's when the call was scored but its newest message is shaped so.
 
               log["policy_block"] is set only for a block that is Straiker's verdict on a call it scored:
               every other block (a re-check's, an outage, a refused key, unreadable traffic) is not, and a
@@ -613,11 +628,11 @@ Resources:
                   log["policy_block"] = bool(scored or replayed)
                   return True, reason or DEFAULT_BLOCK_TEXT
               if scored or replayed:
-                  newest = recheck[3]() if recheck and len(recheck) > 3 else None
-                  if newest is None:
+                  bodies = recheck[3]() if recheck and len(recheck) > 3 else []
+                  if not bodies:
                       return False, ""
                   log["recheck_reason"] = "newest-prompt"
-                  return _recheck(newest, recheck[0], log)
+                  return _recheck(bodies, recheck[0], log)
               # The reply reports no events: an unread call is not an allowed one. Check it again, as a
               # plain conversation.
               if recheck and _quota_probe(recheck[2]()):
@@ -627,27 +642,36 @@ Resources:
               if body is None:
                   return unreadable(log, "the call has no text to check")
               log["recheck_reason"] = "no-events"
-              return _recheck(body, recheck[0], log)
+              return _recheck([body] + (recheck[4]() if len(recheck) > 4 else []), recheck[0], log)
 
 
-          def _recheck(body: dict, headers: dict, log: dict) -> tuple[bool, str]:
+          def _recheck(bodies: list, headers: dict, log: dict) -> tuple[bool, str]:
+              """Check the call again in each body in turn, until one blocks. The first body is the call
+              itself (the conversation, or the newest message whole): it must be read, or the call is
+              stopped. The others check parts of it on their own, so only their verdicts count."""
               log["recheck"] = True
-              asked = _ask(body, headers, log, "recheck_")
-              log["straiker_ms"] = log.get("straiker_ms", 0) + log.get("recheck_straiker_ms", 0)
-              if asked[0] == "decided":
-                  return asked[1], asked[2]
-              _, block, reason, answer = asked
-              _record(log, answer, block, "recheck_")
-              if block:
-                  log["decision"] = "block"
-                  return True, reason or DEFAULT_BLOCK_TEXT
-              if any(_events(answer)):
-                  log["decision"] = "allow"
-                  return False, ""
-              # The interceptor read the call, and Straiker scored nothing in it: always stopped, whatever
-              # AllowUnreadable says (that setting is for traffic the interceptor cannot read).
-              log.update(decision="block-unscored", error="no events on the call or its re-check")
-              return True, UNSCORED_TEXT
+              if len(bodies) > 1:
+                  log["recheck_count"] = len(bodies)
+              for i, body in enumerate(bodies):
+                  spent = log.get("recheck_straiker_ms", 0)
+                  asked = _ask(body, headers, log, "recheck_")
+                  log["straiker_ms"] = log.get("straiker_ms", 0) + log.get("recheck_straiker_ms", 0) - spent
+                  if asked[0] == "decided":
+                      return asked[1], asked[2]
+                  _, block, reason, answer = asked
+                  _record(log, answer, block, "recheck_")
+                  if block:
+                      log["decision"] = "block"
+                      if len(bodies) > 1:
+                          log["recheck_blocked_by_body"] = i + 1
+                      return True, reason or DEFAULT_BLOCK_TEXT
+                  if i == 0 and not any(_events(answer)):
+                      # The interceptor read the call, and Straiker scored nothing in it: always stopped,
+                      # whatever AllowUnreadable says (that setting is for traffic the interceptor cannot read).
+                      log.update(decision="block-unscored", error="no events on the call or its re-check")
+                      return True, UNSCORED_TEXT
+              log["decision"] = "allow"
+              return False, ""
 
 
           _ZERO_EVENT: dict = {}  # gateway request id -> time, for prompts Straiker recorded nothing for
@@ -882,36 +906,80 @@ Resources:
               return ids
 
 
-          def newest_body(items, user: str, session: str, coding: bool = False) -> dict | None:
-              """The newest user message alone, checked again when its text may not have been read as the
-              prompt: a part starts as one of a coding agent's own internal prompts; its last text part is
-              wrapped as Claude Code's added context; or, for a coding agent, its text is spread over
-              several parts that are not added context, or sits beside a Skill tool result. All its text
-              parts go in one labelled block, newest first."""
-              converted = None
+          MAX_PART_CHECKS = 4  # the most parts of one message checked one by one
+
+
+          def split_parts(texts: list) -> tuple[list, list]:
+              """(added context, the caller's own parts) of a user message's text parts. Parts that start
+              with Claude Code's <system-reminder tag are the client's added context, except the last part:
+              Claude Code puts its added context before the typed prompt, never after it."""
+              context = [t for t in texts[:-1] if t.startswith(REMINDER_TAG)]
+              own = [t for t in texts[:-1] if not t.startswith(REMINDER_TAG)] + texts[-1:]
+              return context, own
+
+
+          def turn_blocks(texts: list, label: str = LABEL) -> list:
+              """A user turn's text as a re-check sends it: the added context in one block, then the caller's
+              own parts joined in a labelled block of their own, last, so the client's context, however
+              long, is not read as part of what the caller typed. Every part is still sent."""
+              context, own = split_parts(texts)
+              blocks = [{"type": "text", "text": "\n\n".join(context)}] if context else []
+              if own:
+                  blocks.append({"type": "text", "text": label + "\n\n".join(own)})
+              return blocks
+
+
+          def _newest_user_texts(items) -> tuple[list, list] | None:
+              """(text parts, all blocks) of the newest user message, without the compaction instruction."""
               for item in reversed(items if isinstance(items, list) else []):
                   candidate = _recheck_message(item)
                   if candidate and candidate[0] == "user":
-                      converted = candidate
-                      break
-              if converted is None:
-                  return None
-              texts = [b["text"].strip() for b in converted[1] if b["type"] == "text" and b["text"].strip()]
-              if not texts:
-                  return None
+                      blocks = _clean(candidate[1], "user")
+                      return [b["text"] for b in blocks if b["type"] == "text"], blocks
+              return None
+
+
+          def _body(content: list, user: str, session: str) -> dict:
+              return {"messages": [{"role": "user", "content": content}], "user_name": user, "session_id": session}
+
+
+          def part_bodies(items, user: str, session: str) -> list:
+              """The newest user message's own parts one by one, each after the message's added context, when
+              it has more than one: each part is then read where a typed prompt is, and no other part the
+              caller sends beside it changes how it is read. Newest first, at most MAX_PART_CHECKS."""
+              newest = _newest_user_texts(items)
+              if newest is None:
+                  return []
+              context, own = split_parts(newest[0])
+              if len(own) < 2:
+                  return []
+              head = [{"type": "text", "text": "\n\n".join(context)}] if context else []
+              return [_body(head + [{"type": "text", "text": LABEL + part}], user, session)
+                      for part in list(reversed(own))[:MAX_PART_CHECKS]]
+
+
+          def newest_bodies(items, user: str, session: str, coding: bool = False) -> list:
+              """The newest user message alone, checked again when its text may not have been read as the
+              prompt: a part starts as one of a coding agent's own internal prompts; its last text part is
+              wrapped as Claude Code's added context; or, for a coding agent, its text is spread over
+              several parts that are not added context, or sits beside a Skill tool result. The message
+              whole (see turn_blocks), then each of its own parts (see part_bodies)."""
+              newest = _newest_user_texts(items)
+              if newest is None or not newest[0]:
+                  return []
+              texts, blocks = newest
               skills = _skill_call_ids(items)
               reasons = (any(t.startswith(_CLIENT_PREFIXES) for t in texts) or texts[-1].startswith(REMINDER_TAG)
                          or (coding and (sum(1 for t in texts if not t.startswith(REMINDER_TAG)) > 1
-                                         or any(b["type"] == "tool_result" and b["tool_use_id"] in skills for b in converted[1]))))
+                                         or any(b["type"] == "tool_result" and b["tool_use_id"] in skills for b in blocks))))
               if not reasons:
-                  return None
-              return {"messages": [{"role": "user", "content": [{"type": "text", "text": LABEL + "\n\n".join(reversed(texts))}]}],
-                      "user_name": user, "session_id": session}
+                  return []
+              return [_body(turn_blocks(texts), user, session)] + part_bodies(items, user, session)
 
 
           def recheck_body(prompt_items, user: str, session: str, answer_items=None) -> dict | None:
               """The call as a plain conversation: its messages in order, with their roles; each user turn's
-              text in one labelled block (an instruction turn's labelled as such) and its tool results in a
+              text as turn_blocks sends it (an instruction turn's labelled as such) and its tool results in a
               message of their own; tool calls kept; without the top-level system prompt, tool definitions or
               Claude Code's compaction instruction; on the answer side, the answer after them. None: the call
               has no text."""
@@ -925,15 +993,14 @@ Resources:
                       if blocks:
                           messages.append({"role": "assistant", "content": blocks})
                       continue
-                  # A user (or instruction) turn: its tool results in a message of their own, then its text
-                  # in one labelled block, so every part of it is read as what the user sent.
+                  # A user (or instruction) turn: its tool results in a message of their own, then its text,
+                  # so every part of it is read as what the user sent.
                   results = [b for b in blocks if b["type"] != "text"]
                   texts = [b["text"] for b in blocks if b["type"] == "text"]
                   if results:
                       messages.append({"role": "user", "content": results})
                   if texts:
-                      label = INSTRUCTIONS_LABEL if role == "system" else LABEL
-                      messages.append({"role": "user", "content": [{"type": "text", "text": label + "\n\n".join(texts)}]})
+                      messages.append({"role": "user", "content": turn_blocks(texts, INSTRUCTIONS_LABEL if role == "system" else LABEL)})
               if not messages:
                   return None
               return {"messages": messages, "user_name": user, "session_id": session}
@@ -955,8 +1022,8 @@ Resources:
 
 
           def _jwt_claims(token: str) -> dict:
-              """Claims of the inbound bearer token. The gateway's inbound authorizer has verified the
-              token before any interceptor runs; this only reads it."""
+              """Claims of the inbound bearer token, read without verifying it. Only for a gateway whose
+              inbound authorizer verified the token (see gateway_authorizer)."""
               parts = token.split(".")
               if len(parts) != 3:
                   return {}
@@ -965,6 +1032,66 @@ Resources:
                   return claims if isinstance(claims, dict) else {}
               except (ValueError, TypeError):
                   return {}
+
+
+          # The gateway's inbound authorizer, read from AgentCore (GetGateway): only CUSTOM_JWT verifies a
+          # bearer token before the interceptor runs. The event does not say which authorizer a gateway has.
+          JWT_AUTHORIZER = "CUSTOM_JWT"
+          AUTHORIZER_TTL_S = 300
+          _authorizers: dict = {}  # gateway ARN -> (authorizer type or None, time read)
+
+
+          def _control_url(gateway_arn: str) -> tuple[str, str]:
+              """(GetGateway URL, Region) for a gateway ARN: arn:<partition>:bedrock-agentcore:<region>:<account>:gateway/<id>."""
+              parts = gateway_arn.split(":", 5)
+              if len(parts) != 6 or parts[2] != "bedrock-agentcore" or not parts[5].startswith("gateway/"):
+                  raise ValueError("not a gateway ARN")
+              region, gid = parts[3], parts[5].split("/", 1)[1]
+              if not re.match(r"^[a-z0-9-]+$", region) or not re.match(r"^[A-Za-z0-9-]{1,128}$", gid):
+                  raise ValueError("not a gateway ARN")
+              suffix = "amazonaws.com.cn" if parts[1] == "aws-cn" else "amazonaws.com"
+              return "https://bedrock-agentcore-control.%s.%s/gateways/%s/" % (region, suffix, gid), region
+
+
+          def _get_gateway(gateway_arn: str) -> dict:
+              """GetGateway as a signed REST call, with the function's own credentials, in at most 2 seconds
+              (an SDK in the Lambda runtime may not know the AgentCore control plane)."""
+              import urllib.request
+
+              from botocore.auth import SigV4Auth  # in the Lambda runtime; imported here so tests need no AWS SDK
+              from botocore.awsrequest import AWSRequest
+              from botocore.session import get_session
+
+              url, region = _control_url(gateway_arn)
+              req = AWSRequest(method="GET", url=url)
+              SigV4Auth(get_session().get_credentials().get_frozen_credentials(), "bedrock-agentcore", region).add_auth(req)
+              deadline = _budget.get("deadline") or (time.monotonic() + 2.0)
+              timeout = max(0.2, min(2.0, deadline - time.monotonic()))
+              with urllib.request.urlopen(urllib.request.Request(url, headers=dict(req.headers.items())), timeout=timeout) as r:
+                  return json.loads(r.read())
+
+
+          def gateway_authorizer(gateway_arn: str | None, log: dict | None = None) -> str | None:
+              """The gateway's inbound authorizer type (CUSTOM_JWT, AWS_IAM, NONE), kept for five minutes.
+              None when it cannot be read: a bearer token's claims are then not trusted. A failed re-read
+              keeps the type already known and tries again in 30 seconds."""
+              if not gateway_arn:
+                  return None
+              cached = _authorizers.get(gateway_arn)
+              if cached and time.time() - cached[1] < (AUTHORIZER_TTL_S if cached[0] else 30):
+                  return cached[0]
+              try:
+                  value = _get_gateway(gateway_arn).get("authorizerType")
+                  value = str(value).strip().upper() if value else None
+              except Exception as exc:
+                  if log is not None:
+                      log["authorizer_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+                  if cached and cached[0]:
+                      _authorizers[gateway_arn] = (cached[0], time.time() - AUTHORIZER_TTL_S + 30)
+                      return cached[0]
+                  value = None
+              _authorizers[gateway_arn] = (value, time.time())
+              return value
 
 
           def gateway_name(gateway_arn: str | None) -> str | None:
@@ -991,11 +1118,16 @@ Resources:
           _SAFE_ID = re.compile(r"^[A-Za-z0-9._:@/+=-]{1,128}$")
 
 
+          def header_safe_session(session: str) -> str:
+              """A session id as it is, or hashed whole when it has characters unsafe for a header."""
+              return session if _SAFE_ID.match(session) else "h-" + hashlib.sha256(session.encode("utf-8", "replace")).hexdigest()[:24]
+
+
           def scoped_session(session: str, user: str, owner: str) -> str:
               """A session id a caller supplied, bound to its user and agent: another caller who sends the
               same id lands in a session of its own. An id with characters unsafe for a header is hashed."""
-              sid = session if _SAFE_ID.match(session) else "h-" + hashlib.sha256(session.encode("utf-8", "replace")).hexdigest()[:24]
-              return "%s~%s" % (sid, hashlib.sha256(("%s|%s" % (user, owner)).encode("utf-8", "replace")).hexdigest()[:10])
+              return "%s~%s" % (header_safe_session(session),
+                                hashlib.sha256(("%s|%s" % (user, owner)).encode("utf-8", "replace")).hexdigest()[:10])
 
 
           def _sigv4_key_id(headers: dict | None) -> str | None:
@@ -1003,10 +1135,16 @@ Resources:
               return m.group(1) if m else None
 
 
-          def identity(request: dict, gateway_arn: str | None, request_id: str | None = None) -> dict:
+          def identity(request: dict, gateway_arn: str | None, request_id: str | None = None, log: dict | None = None) -> dict:
               headers = request.get("headers") or {}
               token = _bearer(headers)
-              claims = _jwt_claims(token)
+              # A bearer token's claims name the user only where the gateway verified the token: on a gateway
+              # with any other authorizer (NONE included), anyone can send a token that names anyone.
+              authorizer = gateway_authorizer(gateway_arn, log) if token else None
+              trusted = authorizer == JWT_AUTHORIZER
+              claims = _jwt_claims(token) if trusted else {}
+              if token and log is not None:
+                  log.update(authorizer=authorizer, claims_trusted=trusted)
               client_id = claims.get("client_id") or claims.get("azp") or (
                   claims.get("aud") if isinstance(claims.get("aud"), str) else None)
               user = next((str(claims[f]) for f in ("email", "username", "cognito:username", "preferred_username", "upn")
@@ -1112,22 +1250,21 @@ Resources:
               return texts
 
 
-          def _result_blocks(result: dict, log: dict) -> list:
-              """Tool-result text blocks, MAX_RESULT_CHARS in total. Empty parts are skipped, never a stop."""
-              blocks, used = [], 0
-              for text in _content_texts(result):
-                  if not text:
-                      continue
-                  room = MAX_RESULT_CHARS - used
-                  if room <= 0:
-                      log["truncated"] = True
-                      break
-                  if len(text) > room:
-                      log["truncated"] = True
-                      text = text[:room]
-                  used += len(text)
-                  blocks.append({"type": "text", "text": text})
-              return blocks
+          def result_windows(result: dict) -> list | None:
+              """A tool result's text as the windows it is checked in, each a list of text blocks: the
+              result itself when it holds at most MAX_RESULT_CHARS, else overlapping windows of that size
+              that together cover every character (an overlap of a tenth of a window, so text up to that
+              long is whole in at least one). None: more than MAX_RESULT_WINDOWS windows, too long to check.
+              Empty parts are skipped, never a stop."""
+              texts = [t for t in _content_texts(result) if t]
+              if sum(len(t) for t in texts) <= MAX_RESULT_CHARS:
+                  return [[{"type": "text", "text": t} for t in texts]]
+              joined = "\n\n".join(texts)
+              overlap = MAX_RESULT_CHARS // 10
+              starts = range(0, len(joined) - overlap, MAX_RESULT_CHARS - overlap)
+              if len(starts) > MAX_RESULT_WINDOWS:
+                  return None
+              return [[{"type": "text", "text": joined[s:s + MAX_RESULT_CHARS]}] for s in starts]
 
 
           def _arguments(params: dict):
@@ -1141,20 +1278,22 @@ Resources:
               return args if isinstance(args, dict) else ({} if args is None else {"arguments": args})
 
 
-          def _mcp_turn(rpc: dict, ident: dict, request_id, log: dict, result: dict | None = None) -> dict:
+          def _mcp_turn(rpc: dict, ident: dict, request_id, result_blocks: list | None = None, is_error: bool = False,
+                        window: int = 0) -> dict:
               params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
               gateway_tool, args = str(params.get("name", "")), _arguments(params)
               server, tool, name = _tool_names(gateway_tool, ident.get("gateway"))
               tid = _tool_use_id(ident["session"], request_id, rpc.get("id"), gateway_tool, args)
-              if result is not None and RESULT_SCAN == "pair":
+              if result_blocks is not None and RESULT_SCAN == "pair":
                   # The result check sends the call again, under an id of its own, beside its result,
                   # so the two are checked together. The call is then recorded twice.
                   tid += "_r"
+              if window:
+                  tid += "_w%d" % (window + 1)  # each further window of a long result is a call of its own
               messages = [{"role": "assistant", "content": [{"type": "tool_use", "id": tid, "name": name, "input": args}]}]
-              if result is not None:
+              if result_blocks is not None:
                   messages.append({"role": "user", "content": [{
-                      "type": "tool_result", "tool_use_id": tid, "content": _result_blocks(result, log),
-                      "is_error": bool(result.get("isError"))}]})
+                      "type": "tool_result", "tool_use_id": tid, "content": result_blocks, "is_error": bool(is_error)}]})
               return {"messages": messages,
                       "tools": [{"name": name, "description": "MCP tool %s on server %s" % (tool, server),
                                  "input_schema": {"type": "object"}}],
@@ -1280,7 +1419,7 @@ Resources:
           def check_tool_call(rpc: dict, request: dict, phase: str, response_body, gateway_arn, request_id, log):
               """(block, reason, block body) for one tools/call, request or response side."""
               protocol = _header(request.get("headers"), "mcp-protocol-version")
-              ident = identity(request, gateway_arn, request_id)
+              ident = identity(request, gateway_arn, request_id, log)
               params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
               log.update(user=ident["user"], session=ident["session"], agent=ident["agent"], tool=str(params.get("name")))
               headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": ident["session"]}
@@ -1291,13 +1430,38 @@ Resources:
                                                  lambda: visible_text(turn["messages"])))
 
               def result_check(result):
-                  return turn_check(_mcp_turn(rpc, ident, request_id, log, result), result_headers)
+                  # Every character the client will receive is checked: a long result in windows, one check
+                  # each, until one blocks. A result too long for that is unreadable (AllowUnreadable decides).
+                  windows = result_windows(result)
+                  if windows is None:
+                      return unreadable(log, "a tool result too long to check in %d windows" % MAX_RESULT_WINDOWS)
+                  if len(windows) > 1:
+                      log["result_windows"] = len(windows)
+                  detected, controls = [], []  # detections in any window, so a later window's record cannot hide them
+                  for i, blocks in enumerate(windows):
+                      block, reason = turn_check(_mcp_turn(rpc, ident, request_id, blocks, result.get("isError"), i),
+                                                 result_headers)
+                      if block:
+                          if len(windows) > 1:
+                              log["blocked_window"] = i + 1
+                          return block, reason
+                      if len(windows) > 1 and log.get("decision") == "fail-open":
+                          # FailOpen covers Straiker being unavailable, not a result too long to check in
+                          # time: a long result some window of which got no verdict is unreadable.
+                          return unreadable(log, "window %d of a long tool result got no verdict" % (i + 1))
+                      if "detect" in (log.get("action"), log.get("recheck_action")):
+                          detected.append(i + 1)
+                          controls += [c for c in (log.get("controls") or []) + (log.get("recheck_controls") or [])
+                                       if c not in controls]
+                  if detected and len(windows) > 1:
+                      log.update(action="detect", controls=controls, detected_windows=detected)
+                  return False, ""
 
               def done(block, reason):
                   return block, reason, (_block_body(rpc, reason, phase, protocol, request_id) if block else None)
 
               if phase == "request":
-                  return done(*turn_check(_mcp_turn(rpc, ident, request_id, log), headers))
+                  return done(*turn_check(_mcp_turn(rpc, ident, request_id), headers))
               messages = _mcp_messages(response_body)
               if len(messages) == 1 and _own_block(messages[0], request_id):
                   log["decision"] = "pass-own-block"
@@ -2105,12 +2269,19 @@ Resources:
                   events = _eventstream_events(raw)
                   if any(isinstance(e, dict) and "type" in e for e in events):
                       return _anthropic_message(events)
+                  if any(isinstance(e, dict) and isinstance(e.get("choices"), list) for e in events):
+                      return _openai_messages(events)  # OpenAI-format models on Bedrock: chat completion chunks
                   msg = _converse_message(events)
                   if not msg.pop("recognised"):  # other model families' chunks (Llama, Titan, Mistral): their text
                       texts = _texts(events, [])
                       if not texts:
                           raise Unreadable("event stream has no text")
                       msg["content"] = [{"type": "text", "text": "".join(texts)}]
+                  # The stream's own id, if it has one (a block this interceptor wrote carries its mark there).
+                  msg["id"] = next((e.get("id") if isinstance(e.get("id"), str) else e["messageStart"].get("id")
+                                    for e in events if isinstance(e.get("id"), str) or (
+                                        isinstance(e.get("messageStart"), dict) and isinstance(e["messageStart"].get("id"), str))),
+                                   None)
                   return msg
               if "event-stream" in ctype:
                   events = [d for _, d in _sse_events(raw.decode("utf-8", "replace"))]
@@ -2166,8 +2337,79 @@ Resources:
               return prefix + _sig(request_id, "request")[:24]
 
 
+          EVENTSTREAM = "application/vnd.amazon.eventstream"
+
+
+          def eventstream_message(payload: dict, event_type: str = "chunk") -> bytes:
+              """One AWS event stream message (application/vnd.amazon.eventstream): a prelude with its CRC32,
+              string headers, the JSON payload, and a CRC32 of the whole message."""
+              data = json.dumps(payload).encode()
+              headers = b""
+              for name, value in ((":event-type", event_type), (":content-type", "application/json"), (":message-type", "event")):
+                  headers += bytes([len(name)]) + name.encode() + b"\x07" + struct.pack(">H", len(value)) + value.encode()
+              prelude = struct.pack(">II", 16 + len(headers) + len(data), len(headers))
+              prelude += struct.pack(">I", zlib.crc32(prelude))
+              message = prelude + headers + data
+              return message + struct.pack(">I", zlib.crc32(message))
+
+
+          def _chunks(events: list) -> bytes:
+              """InvokeModelWithResponseStream: each model event a `chunk` whose `bytes` is the event's JSON."""
+              return b"".join(eventstream_message({"bytes": base64.b64encode(json.dumps(e).encode()).decode()}) for e in events)
+
+
+          def _anthropic_events(message: dict, text: str) -> list:
+              """The events of an Anthropic Messages stream that carries one text block."""
+              return [
+                  {"type": "message_start", "message": dict(message, content=[])},
+                  {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                  {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+                  {"type": "content_block_stop", "index": 0},
+                  {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 0}},
+                  {"type": "message_stop"},
+              ]
+
+
+          def _bedrock_stream(dialect: str, family: str | None, model, text: str, request_id) -> bytes:
+              """The block as a streamed Bedrock reply, in the model family's own stream events: Converse
+              stream events for converse-stream, else InvokeModelWithResponseStream chunks."""
+              mid = _block_id("msg_straiker_", request_id)
+              intervened = {"amazon-bedrock-guardrailAction": "INTERVENED"}
+              converse = [("messageStart", {"role": "assistant", "id": mid}),
+                          ("contentBlockDelta", {"delta": {"text": text}, "contentBlockIndex": 0}),
+                          ("contentBlockStop", {"contentBlockIndex": 0})]
+              if dialect == "converse":
+                  return b"".join(eventstream_message(data, name) for name, data in converse + [
+                      ("messageStop", {"stopReason": "guardrail_intervened"}),
+                      ("metadata", {"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}, "metrics": {"latencyMs": 0}})])
+              if family == "nova":
+                  return _chunks([{name: data} for name, data in converse] + [{"messageStop": dict({"stopReason": "end_turn"}, **intervened)}])
+              if family == "openai":
+                  return _chunks([{"id": _block_id("chatcmpl-straiker-", request_id), "object": "chat.completion.chunk",
+                                   "created": int(time.time()), "model": model,
+                                   "choices": [{"index": 0, "delta": {"role": "assistant", "content": text},
+                                                "finish_reason": "content_filter"}], **intervened}])
+              if family == "llama":
+                  return _chunks([{"id": mid, "generation": text, "prompt_token_count": 0, "generation_token_count": 0,
+                                   "stop_reason": "stop", **intervened}])
+              if family == "mistral":
+                  return _chunks([{"id": mid, "outputs": [{"text": text, "stop_reason": "stop"}], **intervened}])
+              if family == "titan":
+                  return _chunks([{"id": mid, "outputText": text, "index": 0, "totalOutputTextTokenCount": 0,
+                                   "completionReason": "CONTENT_FILTERED", "inputTextTokenCount": 0, **intervened}])
+              if family == "cohere":
+                  return _chunks([{"id": mid, "is_finished": False, "event_type": "text-generation", "text": text},
+                                  {"is_finished": True, "event_type": "stream-end", "finish_reason": "COMPLETE",
+                                   "response": {"text": text}, **intervened}])
+              message = {"id": mid, "type": "message", "role": "assistant", "model": model, "content": [],
+                         "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}, **intervened}
+              return _chunks(_anthropic_events(message, text))
+
+
           def _reply_body(dialect: str, family: str | None, model, text: str, stream: bool, request_id) -> tuple:
               """(content type, body): the block as the model's own completed reply, in the caller's format."""
+              if stream and dialect in ("bedrock", "converse"):
+                  return EVENTSTREAM, _bedrock_stream(dialect, family, model, text, request_id)
               if dialect == "openai" or (dialect == "bedrock" and family == "openai"):
                   cid = _block_id("chatcmpl-straiker-", request_id)
                   if stream:
@@ -2269,13 +2511,14 @@ Resources:
                   # whole conversation with it. A block that is not a verdict on what the call says (an
                   # outage, a re-check, unreadable traffic) is an error instead, and the conversation stays.
                   status, ctype, body = 400, "application/json", _request_error_body(dialect, text)
-              elif (MODEL_BLOCK_STYLE == "error" and not coding_client) or (dialect in ("bedrock", "converse") and stream):
-                  # A Bedrock event stream is binary-framed, so a streamed Bedrock call always gets the error.
+              elif MODEL_BLOCK_STYLE == "error" and not coding_client:
                   status, ctype, body = 403, "application/json", _error_body(dialect, text)
               else:
+                  # A streamed Bedrock call gets the reply as an AWS event stream, coding agents included.
                   status, (ctype, body) = 200, _reply_body(dialect, family, model, text, stream, request_id)
+              data = body if isinstance(body, bytes) else body.encode()
               return {"interceptorOutputVersion": OUT_VERSION, "http": {"transformedGatewayResponse": {
-                  "statusCode": status, "contentType": ctype, "body": base64.b64encode(body.encode()).decode()}}}
+                  "statusCode": status, "contentType": ctype, "body": base64.b64encode(data).decode()}}}
 
 
           def _http_rpc_block(body: dict, status: int = 200) -> dict:
@@ -2333,7 +2576,7 @@ Resources:
                   return _http_block(dialect, None, path_model, reason, path_stream, bool(_ua_client(headers_in)), request_id,
                                      policy_block=False) if block else passthrough
 
-              ident = identity(request, gateway_arn, request_id)
+              ident = identity(request, gateway_arn, request_id, log)
               model = body.get("model") or path_model
               family = bedrock_family(dialect, body, model) if dialect in ("bedrock", "converse") else None
               client, client_session = _coding_client(headers_in, dialect, body)
@@ -2342,8 +2585,14 @@ Resources:
               compaction = compaction_call(body)
               error_client = client or _ua_client(headers_in) or ("compaction" if compaction else None)
               caller_session = body.get("session_id") if isinstance(body.get("session_id"), str) and body.get("session_id") else None
-              supplied = client_session or caller_session
-              session = scoped_session(supplied, ident["user"], client or ident["agent"]) if supplied else ident["session"]
+              if client and client_session:
+                  # A recognised coding agent's own session id, as the client shows it and as its managed hooks
+                  # and the other Straiker gateways send it, so one client session is one Straiker session.
+                  session = header_safe_session(client_session)
+              elif caller_session:
+                  session = scoped_session(caller_session, ident["user"], client or ident["agent"])
+              else:
+                  session = ident["session"]
               stream = bool(body.get("stream")) or path_stream
               log.update(dialect=dialect, family=family, model=model, stream=stream, user=ident["user"], session=session,
                          client=client, agent=None if client else ident["agent"])
@@ -2372,7 +2621,8 @@ Resources:
                   items = conversation_items(payload)
                   block, reason = check(payload, headers, log,
                                         (recheck_headers, lambda: recheck_body(items, ident["user"], session),
-                                         lambda: visible_text(items), lambda: newest_body(items, ident["user"], session, bool(client))))
+                                         lambda: visible_text(items), lambda: newest_bodies(items, ident["user"], session, bool(client)),
+                                         lambda: part_bodies(items, ident["user"], session)))
                   if error_client and (log.get("recheck_reason") == "no-events" or log.get("decision") == "pass-quota-probe"):
                       _remember_zero_event(request_id)
                   if block:
