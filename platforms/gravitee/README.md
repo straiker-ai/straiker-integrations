@@ -4,14 +4,15 @@
 Management API and added to an API's request and response phases, it checks every model call
 through that API with Straiker Defend AI before the model sees it, and the model's answer before
 your client sees it. A blocked call gets a normal assistant reply that explains the block, in the
-client's own format (Anthropic, OpenAI, OpenAI Responses or Amazon Bedrock, JSON or stream).
+client's own format (Anthropic, OpenAI, OpenAI Responses, Amazon Bedrock, Gemini or Vertex AI,
+JSON or stream).
 
 Unlike the other platforms here, this is not a setup script: it runs inside your gateway on every
 model call. It is published here as a release asset, with a checksum:
 
 | Release asset | SHA-256 | What it is |
 | --- | --- | --- |
-| `gravitee-policy-straiker-0.1.0.zip` | `3743a606da401a59adb882915b111572a293ff4d15a8236f4d90bcb020a5ad52` | The plugin, version 0.1.0 |
+| `gravitee-policy-straiker-0.2.0.zip` | `6be18a14f546d7b39375e8c62a70e222b626fb10dd0bb8b02d12d1dac3170faa` | The plugin, version 0.2.0 |
 
 Tested on Gravitee APIM **4.14.11** Community Edition (official Docker images, no license), with
 v4 HTTP proxy APIs. It is built for the Gravitee APIM 4.x policy API.
@@ -54,11 +55,11 @@ connection.
 Download the pinned release asset and verify its checksum. Never use a copy from `main`.
 
 ```bash
-VERSION=<release>   # a release that lists gravitee-policy-straiker-0.1.0.zip: https://github.com/straiker-ai/straiker-integrations/releases
+VERSION=<release>   # a release that lists gravitee-policy-straiker-0.2.0.zip: https://github.com/straiker-ai/straiker-integrations/releases
 BASE=https://github.com/straiker-ai/straiker-integrations/releases/download/$VERSION
-curl -fsSLO "$BASE/gravitee-policy-straiker-0.1.0.zip"
+curl -fsSLO "$BASE/gravitee-policy-straiker-0.2.0.zip"
 curl -fsSLO "$BASE/SHA256SUMS"
-grep ' gravitee-policy-straiker-0.1.0.zip$' SHA256SUMS | shasum -a 256 -c -
+grep ' gravitee-policy-straiker-0.2.0.zip$' SHA256SUMS | shasum -a 256 -c -
 ```
 
 Copy the zip, unchanged, into the plugin directory of every gateway node and of the Management API
