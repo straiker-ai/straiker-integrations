@@ -12,7 +12,7 @@ model call. It is published here as a release asset, with a checksum:
 
 | Release asset | SHA-256 | What it is |
 | --- | --- | --- |
-| `gravitee-policy-straiker-0.2.0.zip` | `6be18a14f546d7b39375e8c62a70e222b626fb10dd0bb8b02d12d1dac3170faa` | The plugin, version 0.2.0 |
+| `gravitee-policy-straiker-0.2.0.zip` | `afc388a4d91e689c946926ed8fb67dd6918c69b3515dfda6aa587a36039b14af` | The plugin, version 0.2.0 |
 
 Tested on Gravitee APIM **4.14.11** Community Edition (official Docker images, no license), with
 v4 HTTP proxy APIs. It is built for the Gravitee APIM 4.x policy API.
