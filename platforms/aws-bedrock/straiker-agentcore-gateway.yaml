@@ -81,7 +81,7 @@ Parameters:
     Description: >
       What happens to a call the interceptor cannot parse (an unknown format, a body that does not
       decode). false stops it; true lets it through unchecked. A call it did read but Straiker
-      scored nothing in, even on a re-check, is always stopped. Turn it on only for traffic in
+      could not assess, even on a second check, is always stopped. Turn it on only for traffic in
       formats this integration does not know: every call it lets through is unchecked.
 
   TimeoutMs:
@@ -91,7 +91,7 @@ Parameters:
     MaxValue: 12000
     Description: >
       The most time one interceptor invocation spends on Straiker, in whole milliseconds,
-      including any re-check. The function's own timeout is 15 seconds.
+      including any second check. The function's own timeout is 15 seconds.
 
   StraikerDetectUrl:
     Type: String
@@ -281,14 +281,9 @@ Resources:
           A block on the request side answers the client directly, so the tool or the model is never
           called. A block on the response side replaces the result before the client sees it.
 
-          A call whose Straiker reply reports no events (0 scored, 0 replayed) is checked again as a plain
-          conversation, under the call's own identity (a coding agent's for a coding agent's call): the same
-          messages with their roles, each user turn's text in one labelled block (instruction turns labelled
-          as such), tool calls and results kept, without the top-level system prompt, tool definitions or
-          Claude Code's compaction instruction; on the answer side, the answer after them. The newest user
-          message alone is checked again the same way when its text may not have been read as the prompt. The
-          re-check's verdict stands; if it too scores nothing, the call is blocked. A coding agent gets an
-          HTTP 400 error, not a reply it would keep, for any block that is not a verdict on a scored call.
+          Some calls are checked a second time (see check), under the call's own identity (a coding agent's
+          for a coding agent's call), and either check can block. A coding agent gets an HTTP 400 error, not a
+          reply it would keep, for any block that is not a verdict on a scored call.
 
           Three conditions are kept apart:
             Straiker unavailable  connection error, timeout, HTTP 5xx, 408, 425 or 429, or a reply with no
@@ -296,8 +291,8 @@ Resources:
             Straiker refused      any other HTTP status (a wrong or revoked key), or no key to send: always
                                   blocked.
             Unreadable            traffic the interceptor cannot parse (any error while reading it):
-                                  ALLOW_UNREADABLE decides, blocked by default. A call it did read that
-                                  Straiker scores nothing in, even on the re-check, is always blocked.
+                                  ALLOW_UNREADABLE decides, blocked by default. A call it did read whose
+                                  replies report no events, even on a second check, is always blocked.
 
           Environment:
 
@@ -627,7 +622,7 @@ Resources:
 
 
           def _events(answer: dict) -> tuple[int, int]:
-              """(scored, replayed). A missing or malformed count is 0: nothing shown to be read."""
+              """(scored, replayed). A missing or malformed count is 0."""
               s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
               counts = []
               for k in ("events_scored", "events_replayed"):
@@ -652,11 +647,11 @@ Resources:
 
               recheck, when given, is (headers, build, text[, newest[, parts]]): build() returns the call as a
               plain conversation (see recheck_body), or None when it has no text; text() is the call's visible
-              text; newest(), if given, returns the bodies the newest user message is checked again in when
-              its text may not have been read as the prompt (see newest_bodies), or []; parts(), if given,
-              returns the newest user message's own parts one by one when it has more than one (see
-              part_bodies), checked after the conversation. The re-check runs when the reply reports no
-              events, and the newest message's when the call was scored but its newest message is shaped so.
+              text; newest(), if given, returns the bodies the newest user message is checked again in (see
+              newest_bodies), or []; parts(), if given, returns the newest user message's own parts one by
+              one when it has more than one (see part_bodies), checked beside the conversation. The
+              conversation is checked again when the reply reports no events; the newest message, when the
+              reply reports events and newest() returns bodies.
 
               log["policy_block"] is set only for a block that is Straiker's verdict on a call it scored:
               every other block (a re-check's, an outage, a refused key, unreadable traffic) is not, and a
@@ -676,8 +671,7 @@ Resources:
                       return False, ""
                   log["recheck_reason"] = "newest-prompt"
                   return _recheck(bodies, recheck[0], log)
-              # The reply reports no events: an unread call is not an allowed one. Check it again, as a
-              # plain conversation.
+              # The reply reports no events: not an allowed call. Check it again, as a plain conversation.
               if recheck and _quota_probe(recheck[2]()):
                   log["decision"] = "pass-quota-probe"  # a call whose whole text is "quota": nothing to hide
                   return False, ""
@@ -690,10 +684,11 @@ Resources:
 
           def _recheck(bodies: list, headers: dict, log: dict) -> tuple[bool, str]:
               """Check the call again in each body, all at the same time (see in_parallel). The first body is
-              the call itself (the conversation, or the newest message whole): it must be read, or the call is
-              stopped. The others check parts of it on their own, so only their verdicts count. A verdict that
-              blocks wins, then any other block (an outage with FailOpen=false, a refused key), then a first
-              body that recorded nothing, then a pass FailOpen or AllowUnreadable allowed."""
+              the call itself (the conversation, or the newest message whole): its reply must report events,
+              or the call is stopped. The others check parts of it on their own, so only their verdicts count.
+              A verdict that blocks wins, then any other block (an outage with FailOpen=false, a refused key),
+              then a first body whose reply reported no events, then a pass FailOpen or AllowUnreadable
+              allowed."""
               log["recheck"] = True
               if len(bodies) > 1:
                   log["recheck_count"] = len(bodies)
@@ -719,7 +714,7 @@ Resources:
                       return True, a[2]
               first = asked[0]
               if first[0] == "verdict" and not any(_events(first[3])):
-                  # The interceptor read the call, and Straiker scored nothing in it: always stopped, whatever
+                  # The interceptor read the call, and the reply reports no events: always stopped, whatever
                   # AllowUnreadable says (that setting is for traffic the interceptor cannot read).
                   _record(log, first[3], False, "recheck_")
                   log.update(decision="block-unscored", error="no events on the call or its re-check")
@@ -734,7 +729,7 @@ Resources:
               return False, ""
 
 
-          _ZERO_EVENT: dict = {}  # gateway request id -> time, for prompts Straiker recorded nothing for
+          _ZERO_EVENT: dict = {}  # gateway request id -> time, for prompts whose reply reported no events
 
 
           def _remember_zero_event(request_id) -> None:
@@ -846,7 +841,7 @@ Resources:
               return [{"role": "user", "content": inp}] if isinstance(inp, str) else (inp if isinstance(inp, list) else [])
 
 
-          LABEL = "Message:\n"  # starts every user text of a re-check, so none starts as a client's own prompt does
+          LABEL = "Message:\n"  # starts every user text of a re-check
           INSTRUCTIONS_LABEL = "Instructions:\n"  # starts the text of an instruction turn inside the conversation
 
 
@@ -953,14 +948,11 @@ Resources:
 
 
           REMINDER_TAG = "<system-reminder"  # how Claude Code marks the context it adds to a user message
-          # A part that is Claude Code's added context: wholly wrapped in its tag, once or more, nothing else.
           _WRAPPED = re.compile(r"\A(?:\s*<system-reminder>.*?</system-reminder>)+\s*\Z", re.S)
 
 
           def added_context(text: str) -> bool:
-              """True for a part that is entirely wrapped in Claude Code's <system-reminder> tag (one or more
-              wrapped blocks and nothing outside them), as every part Claude Code adds is. A part that only
-              starts with the tag, or has text after it, is the caller's."""
+              """True for a part wholly wrapped in Claude Code's tag, as every part Claude Code adds is."""
               return bool(_WRAPPED.match(text))
 
 
@@ -979,9 +971,8 @@ Resources:
 
 
           def split_parts(texts: list) -> tuple[list, list]:
-              """(added context, the caller's own parts) of a user message's text parts. Parts wholly wrapped
-              in Claude Code's <system-reminder> tag are the client's added context (see added_context), except
-              the last part: Claude Code puts its added context before the typed prompt, never after it."""
+              """(added context, the caller's own parts) of a user message's text parts (see added_context).
+              The last part is always the caller's: Claude Code puts its added context before it."""
               context = [t for t in texts[:-1] if added_context(t)]
               own = [t for t in texts[:-1] if not added_context(t)] + texts[-1:]
               return context, own
@@ -989,8 +980,7 @@ Resources:
 
           def turn_blocks(texts: list, label: str = LABEL) -> list:
               """A user turn's text as a re-check sends it: the added context in one block, then the caller's
-              own parts joined in a labelled block of their own, last, so the client's context, however
-              long, is not read as part of what the caller typed. Every part is still sent."""
+              own parts joined in a labelled block of their own, last. Every part is sent."""
               context, own = split_parts(texts)
               blocks = [{"type": "text", "text": "\n\n".join(context)}] if context else []
               if own:
@@ -1013,26 +1003,24 @@ Resources:
 
 
           def part_bodies(items, user: str, session: str) -> list:
-              """The newest user message's own parts one by one, each after the message's added context, when
-              it has more than one: each part is then read where a typed prompt is, and no other part the
-              caller sends beside it changes how it is read. Newest first, at most MAX_PART_CHECKS."""
+              """The newest user message's own parts one by one, each alone in a body of its own, when it has
+              more than one. The message's added context is not repeated in them: the message whole, which
+              carries it, is checked beside them, so the context is sent once however many parts there are.
+              Newest first, at most MAX_PART_CHECKS."""
               newest = _newest_user_texts(items)
               if newest is None:
                   return []
-              context, own = split_parts(newest[0])
+              own = split_parts(newest[0])[1]
               if len(own) < 2:
                   return []
-              head = [{"type": "text", "text": "\n\n".join(context)}] if context else []
-              return [_body(head + [{"type": "text", "text": LABEL + part}], user, session)
+              return [_body([{"type": "text", "text": LABEL + part}], user, session)
                       for part in list(reversed(own))[:MAX_PART_CHECKS]]
 
 
           def newest_bodies(items, user: str, session: str, coding: bool = False) -> list:
-              """The newest user message alone, checked again when its text may not have been read as the
-              prompt: a part starts as one of a coding agent's own internal prompts; its last text part is
-              wrapped as Claude Code's added context; or, for a coding agent, its text is spread over
-              several parts that are not added context, or sits beside a Skill tool result. The message
-              whole (see turn_blocks), then each of its own parts (see part_bodies)."""
+              """The bodies the newest user message alone is checked again in when one of the conditions
+              below holds, else []: the message whole (see turn_blocks), then each of its own parts (see
+              part_bodies)."""
               newest = _newest_user_texts(items)
               if newest is None or not newest[0]:
                   return []
@@ -1062,8 +1050,7 @@ Resources:
                       if blocks:
                           messages.append({"role": "assistant", "content": blocks})
                       continue
-                  # A user (or instruction) turn: its tool results in a message of their own, then its text,
-                  # so every part of it is read as what the user sent.
+                  # A user (or instruction) turn: its tool results in a message of their own, then its text.
                   results = [b for b in blocks if b["type"] != "text"]
                   texts = [b["text"] for b in blocks if b["type"] == "text"]
                   if results:
@@ -1770,8 +1757,7 @@ Resources:
               return any(all(sign in text for sign in signs) for signs in _COMPACTION_SIGNS)
 
 
-          # Claude Code's own prompt prefixes for its internal calls. A newest prompt that starts like one is
-          # checked again on its own, labelled, even when the rest of the call was scored.
+          # Claude Code's own prompt prefixes for its internal calls (see newest_bodies).
           _CLIENT_PREFIXES = ("[SUGGESTION MODE:", "The user stepped away and is coming back.", "Base directory for this skill:")
 
 
@@ -2771,11 +2757,11 @@ Resources:
               noted = _was_zero_event(request_id)
               if block and error_client and log.get("policy_block") and not log.get("recheck") and (
                       noted or (type(log.get("events_replayed")) is int and log["events_replayed"] == 0 and not FAIL_OPEN)):
-                  # The answer to a prompt Straiker recorded nothing for (a compaction, a suggestion): the
-                  # client would keep a reply as that answer, so a block on it is an error even when it was
-                  # scored. The REQUEST invocation's note says so when this container ran it; otherwise the
-                  # answer's reply does: none of the prompt's events were replayed, so none was recorded
-                  # (with FailOpen, a prompt let through unchecked would look the same, so not then).
+                  # The answer to a prompt whose first check reported no events: the client would keep a
+                  # reply as that answer, so a block on it is an error even when it was scored. The REQUEST
+                  # invocation's note says so when this container ran it; otherwise the answer's reply does:
+                  # none of the prompt's events were replayed (with FailOpen, a prompt let through unchecked
+                  # would look the same, so not then).
                   log.update(policy_block=False, prompt_zero_event=True)
               return blocked(reason, streamed) if block else passthrough
 
