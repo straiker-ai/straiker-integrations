@@ -109,8 +109,10 @@ for the Straiker **Amazon Bedrock AgentCore Gateway** integration. It needs no S
 account: it runs a Lambda function in your account that AgentCore Gateway calls as its REQUEST and
 RESPONSE interceptor, and that sends each MCP tool call and model call to the Straiker Detect API with
 the Straiker API key you paste into the stack. The key is a `NoEcho` parameter, stored in a new Secrets
-Manager secret (or pass `ExistingSecretArn`). The template is over 51,200 bytes, so deploy it from S3
-(the console's quick-create link, or `aws cloudformation deploy --s3-bucket`). What it creates:
+Manager secret (or pass `ExistingSecretArn`). A model call in a format the function does not read is
+stopped unless `AllowUnreadable` is `true`; a call to an agent on AgentCore Runtime behind the gateway
+(its `/invocations` path) passes through unchecked. The template is over 51,200 bytes, so deploy it
+from S3 (the console's quick-create link, or `aws cloudformation deploy --s3-bucket`). What it creates:
 
 | Resource | What it can do |
 | --- | --- |

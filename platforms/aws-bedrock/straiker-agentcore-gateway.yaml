@@ -948,7 +948,9 @@ Resources:
 
 
           REMINDER_TAG = "<system-reminder"  # how Claude Code marks the context it adds to a user message
-          _WRAPPED = re.compile(r"\A(?:\s*<system-reminder>.*?</system-reminder>)+\s*\Z", re.S)
+          # Atomic (Python 3.11 and later): each block ends at its first closing tag and is never taken
+          # back, so the time is linear in the part's length.
+          _WRAPPED = re.compile(r"\A(?>\s*<system-reminder>.*?</system-reminder>)+\s*\Z", re.S)
 
 
           def added_context(text: str) -> bool:
@@ -1660,6 +1662,19 @@ Resources:
               return path.rstrip("/").lower() or "/"
 
 
+          # The gateway's inference endpoint as the interceptor receives its paths: the gateway removes the
+          # /inference prefix (a client's /inference/v1/messages arrives as /v1/messages); a path that still
+          # carries it counts too.
+          _INFERENCE_PREFIXES = ("/inference/", "/model/", "/v1/", "/v1beta/")
+
+
+          def inference_path(path: str) -> bool:
+              """True for a path of the gateway's inference endpoint (see _INFERENCE_PREFIXES), or a path to
+              Gemini's native generateContent."""
+              p = normalize_path(path) + "/"
+              return p.startswith(_INFERENCE_PREFIXES) or ":generatecontent" in p or ":streamgeneratecontent" in p
+
+
           # The model id may itself hold slashes: an inference profile or model ARN.
           _MODEL_PATH = re.compile(r"^(?:/inference)?/model/(.+)/(invoke|invoke-with-response-stream|converse|converse-stream)$",
                                    re.I)
@@ -1669,7 +1684,7 @@ Resources:
               """(dialect, model in the path, path implies a stream, from the path). A conversation-shaped
               body is a model call whatever the path says."""
               p = normalize_path(path)
-              if p.endswith("/v1/messages/count_tokens"):
+              if p.endswith("/v1/messages/count_tokens") or (inference_path(p) and p.endswith("/count-tokens")):
                   return "count_tokens", None, False, True
               if p.endswith("/v1/messages"):
                   return "anthropic", None, False, True
@@ -1869,11 +1884,14 @@ Resources:
               if isinstance(obj, list):
                   return [_scrub(v) for v in obj]
               if isinstance(obj, str) and "://" in obj:
-                  return _URL_IN_TEXT.sub(lambda m: _scrub_url(m.group(0)), obj)  # a URL alone, or inside prose
+                  return _URL_IN_TEXT.sub(lambda m: m.group(1) + _scrub_url(m.group(2)), obj)  # alone, or in prose
               return obj
 
 
-          _URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>()\[\]{}]+")
+          # A URL in text: its scheme starts at the first letter of a run of scheme characters. A match is
+          # tried only where such a run starts (the lookbehind), so each run is scanned once and the time is
+          # linear in the text's length; the run's leading digits, "+", "." or "-" are kept as they are.
+          _URL_IN_TEXT = re.compile(r"(?<![A-Za-z0-9+.-])([0-9+.-]*)([A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>()\[\]{}]+)")
 
 
           def redact(body: dict) -> dict:
@@ -2604,6 +2622,33 @@ Resources:
                   _same(aid, _block_id(p, request_id)) for p in ("msg_straiker_", "chatcmpl-straiker-", "resp_straiker_"))
 
 
+          def _unrecognised_model_call(phase: str, response: dict | None, request_id, log: dict,
+                                       why: str = "a request body on the inference endpoint in a format the interceptor "
+                                                  "does not read") -> dict:
+              """A request body on the inference endpoint in a format the interceptor does not read (Gemini's
+              native API, legacy completions, message batches, ...): unreadable, like other traffic it cannot
+              read, so stopped unless AllowUnreadable. No reply format is known, so the block is HTTP 400 with
+              a JSON message, marked so that the RESPONSE invocation after it passes it on."""
+              passthrough = {"interceptorOutputVersion": OUT_VERSION, "http": {}}
+              if phase == "response" and request_id is not None:
+                  try:
+                      answer = json.loads(_decode(response.get("body"), _header(response.get("headers"), "content-encoding")))
+                  except (Unreadable, ValueError, RecursionError, TypeError):
+                      answer = None
+                  mark = answer.get("straiker") if isinstance(answer, dict) else None
+                  if isinstance(mark, dict) and _same(mark.get("sig"), _sig(request_id, "request")):
+                      log["decision"] = "pass-own-block"
+                      return passthrough
+              block, reason = unreadable(log, why)
+              if not block:
+                  return passthrough
+              out = {"message": reason, "type": "invalid_request_error"}
+              if request_id is not None:
+                  out["straiker"] = {"sig": _sig(request_id, "request")}
+              return {"interceptorOutputVersion": OUT_VERSION, "http": {"transformedGatewayResponse": {
+                  "statusCode": 400, "contentType": "application/json", "body": base64.b64encode(json.dumps(out).encode()).decode()}}}
+
+
           def handle_http(httpev: dict, gateway_arn: str | None, request_id: str | None, log: dict) -> dict:
               request = httpev.get("gatewayRequest") or {}
               response = httpev.get("gatewayResponse")
@@ -2621,6 +2666,8 @@ Resources:
                       block, reason = unreadable(log, str(exc))
                       return _http_block(path_dialect, None, path_model, reason, path_stream, bool(_ua_client(headers_in)),
                                          request_id, policy_block=False) if block else passthrough
+                  if inference_path(path):
+                      return _unrecognised_model_call(phase, response, request_id, log, str(exc))
                   log["decision"] = "pass"
                   return passthrough
               body = _json_body(raw) if raw else None
@@ -2639,6 +2686,8 @@ Resources:
                   block, reason, block_body = check_tool_call(body, request, phase, resp_body, gateway_arn, request_id, log)
                   return _http_rpc_block(block_body) if block else passthrough
 
+              if dialect is None and raw.strip() and inference_path(path):
+                  return _unrecognised_model_call(phase, response, request_id, log)
               if dialect in (None, "count_tokens"):
                   log["decision"] = "pass"
                   return passthrough
