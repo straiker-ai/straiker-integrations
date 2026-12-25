@@ -34,13 +34,9 @@ ROLES ASSIGNED
                                            App Insights components
   Monitoring Reader  @ each subscription   App Insights KQL — required for agent
                                            conversations
-  Foundry User       @ each subscription   Foundry data plane, inherited
-                     @ each project        Foundry data plane, explicit. Granted
-                                           at both scopes on purpose: the project
-                                           grant takes effect quickly and makes
-                                           verification meaningful, the
-                                           subscription grant is the safety net
-                                           if a project grant fails.
+  Foundry User       @ each project plus each selected subscription by default
+  -FoundryProjectGrantsOnly omits the subscription Foundry User grant.
+  Prior and inherited roles remain. New projects require separate grants.
 
 USAGE
   .\azure-foundry-onboarding-setup-powershell.ps1
@@ -63,6 +59,7 @@ param(
     # since no new credential is created.
     [switch]   $VerifyOnly,
     [switch]   $DryRun,
+    [switch]   $FoundryProjectGrantsOnly,
     [string]   $ClientId,
     [string]   $ClientSecret,
 
@@ -71,6 +68,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($FoundryProjectGrantsOnly -and $VerifyOnly) {
+    throw 'The Foundry grant scope option only applies to setup or dry runs.'
+}
 if ($DryRun -and ($VerifyOnly -or $ClientId -or $ClientSecret)) {
     throw 'Use -DryRun without verification options or credentials.'
 }
@@ -373,11 +373,18 @@ if ($allProjects.Count -eq 0) {
 
 if (-not $VerifyOnly) {
     if ($DryRun) { Write-Head 'Planned roles' } else { Write-Head 'Assigning roles' }
+    # Offline-tested scope option. Validate in a test subscription before rollout.
+    $subscriptionRoles = @(@{ r = 'Reader'; d = 'Reader' },
+                           @{ r = 'Monitoring Reader'; d = 'Monitoring Reader' })
+    if ($FoundryProjectGrantsOnly) {
+        Write-Host 'Foundry User limited to discovered project grants. Existing and inherited grants remain.'
+        Write-Host 'Reader and Monitoring Reader still apply at subscription scope.'
+    } else {
+        $subscriptionRoles += @{ r = $FoundryUserRoleId; d = 'Foundry User' }
+    }
     foreach ($sub in $estate) {
         $subScope = "/subscriptions/$($sub.subscription_id)"
-        foreach ($role in @(@{ r = 'Reader'; d = 'Reader' },
-                            @{ r = 'Monitoring Reader'; d = 'Monitoring Reader' },
-                            @{ r = $FoundryUserRoleId; d = 'Foundry User' })) {
+        foreach ($role in $subscriptionRoles) {
             $res = Assign-Role -Role $role.r -Scope $subScope -Label "subscription/$($sub.subscription_id)" -Display $role.d
             if (-not $res.Ok -and $role.d -eq 'Reader') {
                 Write-Host '            Reader is required for discovery — later checks on this subscription will fail.'

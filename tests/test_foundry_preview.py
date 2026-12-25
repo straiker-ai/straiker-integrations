@@ -86,7 +86,7 @@ class Preview(unittest.TestCase):
         self.assertNotIn("Paste these values", p.stdout)
         return p
 
-    def verify(self, cmd, conflict):
+    def verify(self, cmd, conflict, scoped):
         p = self.execute(cmd)
         self.assertEqual(p.returncode, 0, p.stdout)
         self.assertIn("two-year client secret", p.stdout)
@@ -98,6 +98,18 @@ class Preview(unittest.TestCase):
                 "Foundry User @ " + ACCOUNT + "/projects/" + project, p.stdout
             )
         self.assertIn("No changes made", p.stdout)
+        narrow = self.execute(cmd, scoped)
+        self.assertEqual(narrow.returncode, 0, narrow.stdout)
+        self.assertNotIn("Foundry User @ /subscriptions/example\n", narrow.stdout)
+        self.assertEqual(narrow.stdout.count("Foundry User @ "), 2)
+        for project in ("alpha", "beta"):
+            self.assertIn(
+                "Foundry User @ " + ACCOUNT + "/projects/" + project, narrow.stdout
+            )
+        self.assertIn("] Reader @ /subscriptions/example\n", narrow.stdout)
+        self.assertIn("Monitoring Reader @ /subscriptions/example\n", narrow.stdout)
+        self.assertIn("inherited grants remain", narrow.stdout)
+        self.assertNotEqual(self.execute(cmd[:-1], conflict, scoped).returncode, 0)
         incomplete = self.execute(cmd, fail=True)
         self.assertEqual(incomplete.returncode, 2, incomplete.stdout)
         self.assertIn("Incomplete preview", incomplete.stdout)
@@ -113,6 +125,7 @@ class Preview(unittest.TestCase):
                 "--dry-run",
             ],
             "--verify-only",
+            "--foundry-project-grants-only",
         )
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell 7 required")
@@ -129,4 +142,5 @@ class Preview(unittest.TestCase):
                 "-DryRun",
             ],
             "-VerifyOnly",
+            "-FoundryProjectGrantsOnly",
         )

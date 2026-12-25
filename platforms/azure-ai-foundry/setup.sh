@@ -37,13 +37,9 @@
 #                                            App Insights components
 #   Monitoring Reader  @ each subscription   App Insights KQL — required for agent
 #                                            conversations
-#   Foundry User       @ each subscription   Foundry data plane, inherited
-#                      @ each project        Foundry data plane, explicit. Granted
-#                                            at both scopes on purpose: the project
-#                                            grant takes effect quickly and makes
-#                                            verification meaningful, the
-#                                            subscription grant is the safety net
-#                                            if a project grant fails.
+#   Foundry User       @ each project plus each selected subscription by default
+#   --foundry-project-grants-only omits the subscription Foundry User grant.
+#   Prior and inherited roles remain. New projects require separate grants.
 #
 # USAGE
 #   ./azure-foundry-onboarding-setup-bash.sh
@@ -60,6 +56,7 @@ PROJECTS_API="2025-04-01-preview"   # accounts/projects child resource
 FOUNDRY_USER_ROLE_ID="53ca6127-db72-4b80-b1b0-d745d6d5456d"
 
 DRY_RUN=0
+PROJECT_GRANTS_ONLY=0
 VERIFY_ONLY=0
 ARG_CLIENT_ID=""
 ARG_CLIENT_SECRET=""
@@ -78,6 +75,7 @@ while [ $# -gt 0 ]; do
       if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then echo "missing value for $1"; exit 1; fi ;;
   esac
   case "$1" in
+    --foundry-project-grants-only) PROJECT_GRANTS_ONLY=1; shift ;;
     --dry-run)         DRY_RUN=1; shift ;;
     --subscriptions)   IFS=',' read -r -a SUB_LIST <<< "$2"; shift 2 ;;
     --app-name)        APP_NAME="$2"; shift 2 ;;
@@ -90,6 +88,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$PROJECT_GRANTS_ONLY" = 1 ] && [ "$VERIFY_ONLY" = 1 ]; then
+  echo "The Foundry grant scope option only applies to setup or dry runs."
+  exit 1
+fi
 if [ "$DRY_RUN" = 1 ] && { [ "$VERIFY_ONLY" = 1 ] || [ -n "$ARG_CLIENT_ID$ARG_CLIENT_SECRET" ]; }; then
   echo "Use --dry-run without verification options or credentials."
   exit 1
@@ -452,11 +454,18 @@ fi
 
 if [ "$VERIFY_ONLY" != "1" ]; then
   if [ "$DRY_RUN" = 1 ]; then _head "Planned roles"; else _head "Assigning roles"; fi
+  # Offline-tested scope option. Validate in a test subscription before rollout.
+  if [ "$PROJECT_GRANTS_ONLY" = 1 ]; then
+    echo "Foundry User limited to discovered project grants. Existing and inherited grants remain."
+    echo "Reader and Monitoring Reader still apply at subscription scope."
+  fi
   for SUB in "${SUB_LIST[@]}"; do
     _assign_role "Reader"                 "/subscriptions/$SUB" "subscription/$SUB" "Reader" || \
       echo "            Reader is required for discovery — later checks on this subscription will fail."
     _assign_role "Monitoring Reader"      "/subscriptions/$SUB" "subscription/$SUB" "Monitoring Reader"
-    _assign_role "$FOUNDRY_USER_ROLE_ID"  "/subscriptions/$SUB" "subscription/$SUB" "Foundry User"
+    if [ "$PROJECT_GRANTS_ONLY" != 1 ]; then
+      _assign_role "$FOUNDRY_USER_ROLE_ID" "/subscriptions/$SUB" "subscription/$SUB" "Foundry User"
+    fi
   done
 
   i=0

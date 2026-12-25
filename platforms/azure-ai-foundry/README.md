@@ -23,7 +23,7 @@ the values to paste into the Straiker console.
 | Client secret, valid 2 years (appended; existing secrets are kept) | The app registration | The credential Straiker holds. |
 | `Reader` | Each chosen subscription | Discovery of subscriptions, Foundry accounts, projects and Application Insights components. |
 | `Monitoring Reader` | Each chosen subscription | Application Insights queries; required for agent conversations. |
-| `Foundry User` (role ID `53ca6127-db72-4b80-b1b0-d745d6d5456d`, formerly "Azure AI User") | Each chosen subscription **and** each Foundry project | Foundry data plane (listing agents). The project grant takes effect quickly; the subscription grant covers projects added later or a project grant that failed. |
+| `Foundry User` (role ID `53ca6127-db72-4b80-b1b0-d745d6d5456d`, formerly "Azure AI User") | Each discovered project. By default also each chosen subscription. | The subscription grant covers new projects and failed project grants. The project scope option skips that subscription grant. Foundry User includes permissions beyond agent listing. |
 
 The scripts then verify as the service principal: they list Foundry accounts through ARM, call
 `GET /agents` on every project (the call Straiker makes), and run one Application Insights query.
@@ -77,9 +77,26 @@ if ((Get-FileHash azure-ai-foundry-setup.ps1 -Algorithm SHA256).Hash -ne $expect
 | --- | --- | --- |
 | `--subscriptions a,b` | `-SubscriptionIds a,b` | Subscriptions to onboard. Omitted: lists the enabled ones in the tenant and asks (Enter = all). |
 | `--app-name NAME` | `-AppName NAME` | App registration name (default `straiker-foundry-scanner`). |
+| `--foundry-project-grants-only` | `-FoundryProjectGrantsOnly` | Skip subscription-wide Foundry User. Keep the subscription Reader and Monitoring Reader roles. |
 | `--dry-run` | `-DryRun` | Preview the identity, credential and role operations with discovery reads only. |
 | `--verify-only --client-id ID --client-secret S` | `-VerifyOnly -ClientId ID -ClientSecret S` | Assign nothing and create no secret; only enumerate and verify an existing principal. |
 | `--verify-timeout MIN` | `-VerifyTimeoutMinutes MIN` | How long to retry projects that are not readable yet (default 10). |
+
+### Limit where the script grants Foundry User
+
+Use `./setup.sh --dry-run --foundry-project-grants-only --subscriptions <sub-id>` or
+`./setup.ps1 -DryRun -FoundryProjectGrantsOnly -SubscriptionIds <sub-id>`. Review **every**
+listed project. The option includes all discovered projects in each chosen subscription.
+Use a separate manual setup when only a subset is authorized. [Foundry User](https://learn.microsoft.com/azure/foundry/concepts/rbac-foundry)
+has broader capabilities than inventory reads. This option narrows its scope. It cannot remove
+previous or inherited grants, or limit the subscription Reader and Monitoring Reader roles.
+
+For a pilot, use a dedicated principal in a test subscription. Check its inherited access first.
+After approval, keep the scope option when removing the preview flag. Verify that each intended
+project is readable with the principal and review any denied or skipped projects. Add new
+project assignments separately. Rerunning setup without the scope option adds the subscription
+grant and appends another secret. Use the verification-only mode by itself for later checks.
+Offline tests cover both role plans. Effective access still needs live validation.
 
 **Preview before onboarding.** In a build containing this change, run
 `./setup.sh --dry-run --subscriptions <sub-id>` or
