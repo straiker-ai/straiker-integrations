@@ -2932,23 +2932,6 @@ Resources:
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*"
 
-  # A gateway invokes its interceptor as its own service role. The attach function grants each named
-  # gateway's role in the interceptor function's resource policy and never attaches this policy; it
-  # is here for a gateway outside the stack (attach it to that gateway's role yourself). An earlier
-  # version attached it to the named gateways' roles: the first update from it detaches it from them.
-  # Its properties stay as they were: a change to its description would replace the policy.
-  StraikerInterceptorInvokePolicy:
-    Type: AWS::IAM::ManagedPolicy
-    Properties:
-      Description: Lets an AgentCore gateway's service role invoke the Straiker interceptor, nothing else.
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: InvokeStraikerInterceptor
-            Effect: Allow
-            Action: lambda:InvokeFunction
-            Resource: !GetAtt StraikerInterceptorFunction.Arn
-
   StraikerAttachLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -2984,23 +2967,10 @@ Resources:
                 Effect: Allow
                 Action: bedrock-agentcore:GetGateway
                 Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*"
-              - Sid: InvokePolicyHolders
-                Effect: Allow
-                Action: iam:ListEntitiesForPolicy
-                Resource: !Ref StraikerInterceptorInvokePolicy
               - Sid: OwnStackStatus
                 Effect: Allow
                 Action: cloudformation:DescribeStacks
                 Resource: !Ref AWS::StackId
-              # Removes the stack's own invoke policy from a role (an earlier version's attachment, or
-              # one made for a gateway outside the stack, on delete). Nothing can be attached to a role.
-              - Sid: InvokePolicyOffRoles
-                Effect: Allow
-                Action: iam:DetachRolePolicy
-                Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
-                Condition:
-                  ArnEquals:
-                    iam:PolicyARN: !Ref StraikerInterceptorInvokePolicy
               # The interceptor function's resource policy: read it, and remove the statements the stack
               # added. Adding is allowed only for the named gateways' roles (StraikerAttachGatewaysPolicy).
               - Sid: InterceptorResourcePolicy
@@ -3045,21 +3015,14 @@ Resources:
           A gateway invokes its interceptor as its own service role, so attaching first adds one statement
           to the interceptor function's resource policy for that role (lambda:InvokeFunction, the role ARN as
           principal), before the gateway is changed; detaching removes it after, unless another attached
-          gateway still uses the role. A customer's IAM role is never changed to grant anything. Each
+          gateway still uses the role. No IAM role or policy outside the stack is ever read or changed. Each
           statement id is derived from the role ARN, so adding is idempotent and removing a missing one is not
           an error, and every retried write is rebuilt from a fresh GetPolicy.
 
-          An earlier version attached the stack's invoke policy (lambda:InvokeFunction on the interceptor) to
-          each gateway's role instead. The first update from it adds the function statements, waits for them,
-          and only then detaches that policy from the roles of the gateways the stack attaches or detaches, so
-          no gateway is ever without one of the two. A role the policy was put on for another reason (a gateway
-          managed as code outside this stack) keeps it.
-
           Deleting detaches the interceptor from every gateway first, then removes every statement the stack
-          added to the function, then the invoke policy from every role it is attached to, so the policy itself
-          can be deleted. A FAILED or UPDATE_UNSUCCESSFUL gateway is detached too. If a gateway cannot be
+          added to the function. A FAILED or UPDATE_UNSUCCESSFUL gateway is detached too. If a gateway cannot be
           detached (AgentCore refuses the update, or the gateway is still UPDATING when the time runs out), the
-          delete fails and names it, after detaching the others and before removing any statement or policy:
+          delete fails and names it, after detaching the others and before removing any statement:
           the stack, its function and its log stay, so no gateway is left calling a deleted function, and
           deleting the stack again finishes the job once the gateway can be changed.
 
@@ -3074,9 +3037,8 @@ Resources:
           CloudFormation caps at 4,096 bytes; an answer that would not fit fails with the limit and the number
           of gateways that would.
 
-          Resource properties: InterceptorArn, InvokePolicyArn, InvokeGrant (FunctionPolicy; absent in the
-          earlier version), GatewayIdentifiers (gateway ids), Region; or Action: Lookup, Returns and
-          GatewayIdentifiers.
+          Resource properties: InterceptorArn, GatewayIdentifiers (gateway ids), Region; or Action: Lookup,
+          Returns and GatewayIdentifiers.
           """
           import hashlib
           import json
@@ -3107,15 +3069,13 @@ Resources:
 
 
           class Api:
-              """GetGateway and UpdateGateway on the AgentCore control plane, as signed REST calls; the
-              interceptor function's resource policy; and removing an earlier version's invoke policy from
-              gateway service roles (nothing is ever attached to a role)."""
+              """GetGateway and UpdateGateway on the AgentCore control plane, as signed REST calls, and the
+              interceptor function's resource policy. No IAM call at all."""
 
               def __init__(self, region, session=None):
                   self.region = region
                   self.session = session or boto3.session.Session()
                   self.host = "bedrock-agentcore-control.%s.amazonaws.com" % region
-                  self.iam = self.session.client("iam")
                   self.aws_lambda = self.session.client("lambda", region_name=region)
 
               def _lambda(self, op, **kw):
@@ -3146,12 +3106,6 @@ Resources:
                   kw = {"RevisionId": revision} if revision else {}
                   self._lambda("remove_permission", FunctionName=function_arn, StatementId=sid, **kw)
 
-              def detach_policy(self, role_arn, policy_arn):
-                  try:
-                      self.iam.detach_role_policy(RoleName=role_arn.rsplit("/", 1)[-1], PolicyArn=policy_arn)
-                  except self.iam.exceptions.NoSuchEntityException:
-                      pass
-
               def rolling_back(self, stack_id):
                   """True while the stack is rolling back: it then re-applies a list some of whose gateways
                   may have been deleted since, and that must not fail the rollback."""
@@ -3160,14 +3114,6 @@ Resources:
                   except Exception:
                       return False
                   return "ROLLBACK" in status
-
-              def policy_roles(self, policy_arn):
-                  """Every role the policy is attached to."""
-                  roles = []
-                  for page in self.iam.get_paginator("list_entities_for_policy").paginate(PolicyArn=policy_arn,
-                                                                                          EntityFilter="Role"):
-                      roles += [r["RoleName"] for r in page.get("PolicyRoles", [])]
-                  return roles
 
               def _call(self, method, gateway_id, body=None):
                   url = "https://%s/gateways/%s/" % (self.host, urllib.parse.quote(gateway_id, safe=""))
@@ -3454,7 +3400,7 @@ Resources:
                   for _, _, role, _, _ in plans:
                       if role and role not in wanted_roles:
                           wanted_roles.append(role)
-                  # Before any gateway can call the interceptor, and before an earlier version's policy comes off.
+                  # Before any gateway can call the interceptor.
                   if set_grants(api, interceptor_arn, wanted_roles, (), deadline):
                       time.sleep(GRANT_PROPAGATION_S)
               done, written = [], []
@@ -3612,21 +3558,17 @@ Resources:
               return gone(error)
 
 
-          GRANT_MODE = "FunctionPolicy"  # the attachment's InvokeGrant: statements on the function, not role policies
-
-
           def handle(event, api, region, deadline):
               props = event.get("ResourceProperties") or {}
               kind = event["RequestType"]
               if props.get("Action") == "Lookup":
                   return lookup(event, api, region, kind == "Update" and api.rolling_back(event.get("StackId")), deadline)
-              arn, policy = props["InterceptorArn"], props.get("InvokePolicyArn")
+              arn = props["InterceptorArn"]
               if kind == "Delete":
                   # Interceptors first, while every gateway can still call its interceptor; then the function
-                  # statements this stack added, and the invoke policy from every role it is on, so the policy
-                  # itself can be deleted. A gateway already deleted is passed over. One still UPDATING when the
-                  # time runs out fails the delete, after the others are detached and before any statement or
-                  # policy is removed: the stack, its function and this log are kept, so the gateway keeps a
+                  # statements this stack added. A gateway already deleted is passed over. One still UPDATING
+                  # when the time runs out fails the delete, after the others are detached and before any
+                  # statement is removed: the stack, its function and this log are kept, so the gateway keeps a
                   # working interceptor until it can be changed and the stack is deleted again.
                   stuck = []
 
@@ -3644,26 +3586,20 @@ Resources:
                                          "once the gateway is READY, or remove the interceptor from it first."
                                          % "; ".join(stuck)[:2500])
                   set_grants(api, arn, (), our_grants(api.get_policy(arn)[0]), deadline)
-                  if policy:
-                      for role in api.policy_roles(policy):
-                          api.detach_policy(role, policy)
                   return {"AttachedGatewayIds": ""}
               new = ids(props, region)
               if not new:
                   raise ValueError("GatewayIdentifiers is empty: name at least one AgentCore gateway")
-              old_ids, leaving_roles, legacy, old_policy = [], set(), False, None
+              old_ids = []
               tolerate_gone = kind == "Update" and api.rolling_back(event.get("StackId"))
               if kind == "Update":
                   # Detach first: a replaced function's old configuration would hold both points.
                   old_props = event.get("OldResourceProperties") or {}
-                  old_arn, old_policy = old_props.get("InterceptorArn", arn), old_props.get("InvokePolicyArn")
-                  legacy = old_props.get("InvokeGrant") != GRANT_MODE  # the earlier version: a policy on each role
+                  old_arn = old_props.get("InterceptorArn", arn)
                   old_ids = ids(old_props, region)
                   keep = roles_of(api, new, deadline) if old_arn == arn else set()
                   leaving = [gid for gid in old_ids if gid not in new or old_arn != arn]
-                  apply(api, leaving, old_arn, False, deadline, grants=not legacy, keep_roles=keep, skip=lambda gid, e: gone(e))
-                  if legacy:
-                      leaving_roles = roles_of(api, leaving, deadline)
+                  apply(api, leaving, old_arn, False, deadline, keep_roles=keep, skip=lambda gid, e: gone(e))
               changed = []
               try:
                   attached = apply(api, new, arn, True, deadline, changed=changed,
@@ -3672,15 +3608,6 @@ Resources:
                   if kind == "Create":  # leave no gateway half-attached by a stack that failed to create
                       apply(api, changed, arn, False, deadline, skip=lambda gid, e: True)
                   raise
-              if legacy and old_policy:
-                  # The earlier version put its invoke policy on these roles. Each role still in use now has
-                  # its statement on the function (added and waited for above), so the policy comes off the
-                  # roles of the gateways this stack attaches or has just detached; a role it is on for another
-                  # reason keeps it.
-                  mine = {r.rsplit("/", 1)[-1] for r in roles_of(api, new, deadline) | leaving_roles if r}
-                  for role in api.policy_roles(old_policy):
-                      if role in mine:
-                          api.detach_policy(role, old_policy)
               return {"AttachedGatewayIds": ",".join(attached)}
 
 
@@ -3762,8 +3689,6 @@ Resources:
     Properties:
       ServiceToken: !GetAtt StraikerAttachFunction.Arn
       InterceptorArn: !GetAtt StraikerInterceptorFunction.Arn
-      InvokePolicyArn: !Ref StraikerInterceptorInvokePolicy
-      InvokeGrant: FunctionPolicy
       GatewayIdentifiers: !Ref GatewayIdentifiers
       Region: !Ref AWS::Region
 
@@ -3832,9 +3757,6 @@ Outputs:
   StraikerUnavailableAlarmName:
     Description: Alarm that fires when Straiker could not answer.
     Value: !Ref StraikerUnavailableAlarm
-  InterceptorInvokePolicyArn:
-    Description: Optional managed policy that lets a gateway's service role invoke the interceptor, for a gateway outside this stack. The stack does not attach it; each named gateway's role is granted on the function instead.
-    Value: !Ref StraikerInterceptorInvokePolicy
   InterceptorErrorsAlarmName:
     Description: Alarm that fires when the interceptor function itself fails or times out.
     Value: !Ref StraikerInterceptorErrorsAlarm
