@@ -4,10 +4,13 @@ Setup assets for connecting your cloud and AI platforms to [Straiker](https://ww
 scripts and templates you run in your own account to grant Straiker access, and a reference of
 exactly what each one grants.
 
-Every asset runs with your credentials, takes your tenant values as arguments, prints the values to
-paste into the Straiker console, and sends nothing to Straiker. Download them from a
-[release](https://github.com/straiker-ai/straiker-integrations/releases) and check them against its
-`SHA256SUMS`; do not run copies from `main`.
+The setup scripts and role templates run with your credentials, take your tenant values as
+arguments, print the values to paste into the Straiker console, and send nothing to Straiker. The
+exception is `straiker-agentcore-gateway.yaml` ([AWS Bedrock](platforms/aws-bedrock/README.md)): it
+installs a function in your account that sends your gateway's tool calls and model calls to Straiker
+to be checked. Download every asset from a
+[release](https://github.com/straiker-ai/straiker-integrations/releases) and check it against the
+release's `SHA256SUMS`; do not run copies from `main`.
 
 ## Platforms
 
