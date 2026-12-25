@@ -45,6 +45,7 @@ ROLES ASSIGNED
 USAGE
   .\azure-foundry-onboarding-setup-powershell.ps1
   .\azure-foundry-onboarding-setup-powershell.ps1 -SubscriptionIds sub1,sub2
+  .\azure-foundry-onboarding-setup-powershell.ps1 -DryRun
   .\azure-foundry-onboarding-setup-powershell.ps1 -VerifyOnly
 #>
 
@@ -61,6 +62,7 @@ param(
     # Assign nothing; only enumerate and verify. Requires -ClientId/-ClientSecret
     # since no new credential is created.
     [switch]   $VerifyOnly,
+    [switch]   $DryRun,
     [string]   $ClientId,
     [string]   $ClientSecret,
 
@@ -69,6 +71,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($DryRun -and ($VerifyOnly -or $ClientId -or $ClientSecret)) {
+    throw 'Use -DryRun without verification options or credentials.'
+}
 
 $Arm               = 'https://management.azure.com'
 $AccountsApi       = '2023-05-01'
@@ -105,6 +110,9 @@ function Invoke-ArmList {
             return @{ Ok = $false; StatusCode = $resp.StatusCode; Items = @() }
         }
         $page = $resp.Content | ConvertFrom-Json
+        if ($DryRun -and $page.value -isnot [array]) {
+            throw 'Incomplete preview. Unexpected discovery response.'
+        }
         if ($page.value) { $items += $page.value }
         $Url = $page.nextLink
     }
@@ -188,6 +196,10 @@ function Assign-Role {
     param([string] $Role, [string] $Scope, [string] $Label, [string] $Display)
 
     if (-not $Display) { $Display = $Role }
+    if ($DryRun) {
+        Write-Row 'PLAN' "$Display @ $Scope"
+        return @{ Ok = $true }
+    }
     $params = @{ ObjectId = $SpObjectId; Scope = $Scope; ErrorAction = 'Stop' }
     if ($Role -match $GuidRegex) { $params.RoleDefinitionId = $Role } else { $params.RoleDefinitionName = $Role }
 
@@ -249,7 +261,12 @@ Write-Host "Onboarding $($SubscriptionIds.Count) subscription(s)."
 
 # ── Step 2: app registration, service principal, secret ───────────────────────
 
-if ($VerifyOnly) {
+# Preview tested with offline substitutes. Live Azure validation pending.
+if ($DryRun) {
+    Write-Head 'Preview only'
+    Write-Row 'PLAN' "Create or reuse Entra app '$AppName' and its service principal"
+    Write-Row 'PLAN' 'Append a two-year client secret'
+} elseif ($VerifyOnly) {
     if (-not $ClientId -or -not $ClientSecret) {
         Write-Host 'ERROR: -VerifyOnly needs -ClientId and -ClientSecret (no new credential is created).'
         exit 1
@@ -355,7 +372,7 @@ if ($allProjects.Count -eq 0) {
 # everything first lets all of them propagate concurrently.
 
 if (-not $VerifyOnly) {
-    Write-Head 'Assigning roles'
+    if ($DryRun) { Write-Head 'Planned roles' } else { Write-Head 'Assigning roles' }
     foreach ($sub in $estate) {
         $subScope = "/subscriptions/$($sub.subscription_id)"
         foreach ($role in @(@{ r = 'Reader'; d = 'Reader' },
@@ -375,6 +392,15 @@ if (-not $VerifyOnly) {
             }
         }
     }
+}
+
+if ($DryRun) {
+    Write-Host 'Preview only. No changes made. Effective access was not verified.'
+    if (($estate | Where-Object { $_.error }) -or ($foundryAccounts | Where-Object { $_.error })) {
+        Write-Host 'Incomplete preview. Resolve discovery errors first.'
+        exit 2
+    }
+    exit 0
 }
 
 # ── Step 5: verify as the service principal, in waves ─────────────────────────

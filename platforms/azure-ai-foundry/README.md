@@ -1,12 +1,11 @@
 # Azure AI Foundry
 
 `setup.sh` (Azure CLI) and `setup.ps1` (Az PowerShell) are twins: they create an Entra app
-registration and service principal for Straiker, assign it read roles on the subscriptions you
+registration and service principal for Straiker, assign it roles on the subscriptions you
 choose, check with the principal's own credentials that each Foundry project is readable, and print
 the values to paste into the Straiker console.
 
-> Imported verbatim from the hosted copy on 2026-11-11; the console still links the hosted copy
-> until it switches to this repo's releases.
+> Check the version you downloaded. The grant preview requires a build that lists the new option. Older releases and the hosted copy may differ.
 
 ## What this connects
 
@@ -78,19 +77,29 @@ if ((Get-FileHash azure-ai-foundry-setup.ps1 -Algorithm SHA256).Hash -ne $expect
 | --- | --- | --- |
 | `--subscriptions a,b` | `-SubscriptionIds a,b` | Subscriptions to onboard. Omitted: lists the enabled ones in the tenant and asks (Enter = all). |
 | `--app-name NAME` | `-AppName NAME` | App registration name (default `straiker-foundry-scanner`). |
+| `--dry-run` | `-DryRun` | Preview the identity, credential and role operations with discovery reads only. |
 | `--verify-only --client-id ID --client-secret S` | `-VerifyOnly -ClientId ID -ClientSecret S` | Assign nothing and create no secret; only enumerate and verify an existing principal. |
 | `--verify-timeout MIN` | `-VerifyTimeoutMinutes MIN` | How long to retry projects that are not readable yet (default 10). |
 
-**No dry run.** These scripts have no `--dry-run`; every run creates a new client secret and the
-role assignments above. `--verify-only` is the read-only mode, for a principal that already exists.
-Passing `--client-secret` on the command line leaves the secret in your shell history.
+**Preview before onboarding.** In a build containing this change, run
+`./setup.sh --dry-run --subscriptions <sub-id>` or
+`./setup.ps1 -DryRun -SubscriptionIds <sub-id>`. The signed-in operator needs to enumerate
+the selected accounts and projects. The preview displays the intended app and service principal,
+the planned credential creation and the role names and scopes. It makes no assignments, creates
+no credentials and skips access verification. It shows intended grants even if already assigned.
+Resolve discovery errors and repeat the preview if it exits nonzero. Visibility is limited to
+the operator's account. Review inherited grants separately.
 
-The scripts exit 1 when any project is denied, 0 otherwise. They print a per-subscription, per-account,
+Use the verification option separately to check an existing principal. Omit credentials from
+the preview. A secret supplied on the command line can remain in shell history. The preview was
+tested with offline Azure substitutes. A live Azure subscription check is pending.
+
+During verification the scripts exit 1 when any project is denied, 0 otherwise. They print a per-subscription, per-account,
 per-project report and ask you to send it to Straiker; they do not send anything themselves.
 
 ## Values to paste into Straiker
 
-The scripts end with a "Paste these values into Straiker" block (not printed with `--verify-only`).
+The scripts end with a "Paste these values into Straiker" block (omitted in preview and verification-only modes).
 
 | Console field | Value |
 | --- | --- |

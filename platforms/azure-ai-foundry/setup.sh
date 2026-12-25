@@ -59,6 +59,7 @@ PROJECTS_API="2025-04-01-preview"   # accounts/projects child resource
 # name is not consistent across tenants during the rollout.
 FOUNDRY_USER_ROLE_ID="53ca6127-db72-4b80-b1b0-d745d6d5456d"
 
+DRY_RUN=0
 VERIFY_ONLY=0
 ARG_CLIENT_ID=""
 ARG_CLIENT_SECRET=""
@@ -66,12 +67,18 @@ VERIFY_TIMEOUT_MIN=10
 SUB_LIST=()
 
 usage() {
-  sed -n '2,50p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,/^APP_NAME=/{ /^APP_NAME=/!p; }' "$0" | sed 's/^# \{0,1\}//'
+  echo '  --dry-run previews identity, credential and role changes using only discovery reads.'
   exit 0
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --subscriptions|--app-name|--client-id|--client-secret|--verify-timeout)
+      if [ -z "${2:-}" ] || [[ "$2" == --* ]]; then echo "missing value for $1"; exit 1; fi ;;
+  esac
+  case "$1" in
+    --dry-run)         DRY_RUN=1; shift ;;
     --subscriptions)   IFS=',' read -r -a SUB_LIST <<< "$2"; shift 2 ;;
     --app-name)        APP_NAME="$2"; shift 2 ;;
     --verify-only)     VERIFY_ONLY=1; shift ;;
@@ -82,6 +89,11 @@ while [ $# -gt 0 ]; do
     *) echo "unknown option: $1 (try --help)"; exit 1 ;;
   esac
 done
+
+if [ "$DRY_RUN" = 1 ] && { [ "$VERIFY_ONLY" = 1 ] || [ -n "$ARG_CLIENT_ID$ARG_CLIENT_SECRET" ]; }; then
+  echo "Use --dry-run without verification options or credentials."
+  exit 1
+fi
 
 # ── Output helpers ───────────────────────────────────────────────────────────
 
@@ -106,10 +118,16 @@ _arm_list() {
   while [ -n "$url" ] && [ "$pages" -lt 50 ]; do
     page=$(az rest --method get --url "$url" -o json 2>/dev/null)
     if [ $? -ne 0 ] || [ -z "$page" ]; then
-      [ "$pages" -eq 0 ] && { echo "[]"; return 1; }
+      if [ "$DRY_RUN" = 1 ] || [ "$pages" -eq 0 ]; then echo "[]"; return 1; fi
       break
     fi
 
+    # A partial role plan could hide project grants. Fail closed in preview mode.
+    if [ "$DRY_RUN" = 1 ]; then
+      printf '%s' "$page" | _py 'import json, sys
+p=json.load(sys.stdin)
+sys.exit(0 if isinstance(p.get("value"), list) and isinstance(p.get("nextLink") or "",str) else 1)' || return 1
+    fi
     merged=$(_py 'import sys,json
 a = json.loads(sys.argv[1])
 try:
@@ -119,6 +137,7 @@ except Exception:
 v = p.get("value")
 print(json.dumps(a + (v if isinstance(v, list) else [])))' "$acc" "$page")
     # Keep the previous accumulator if the merge itself produced nothing.
+    if [ "$DRY_RUN" = 1 ] && [ -z "$merged" ]; then return 1; fi
     [ -n "$merged" ] && acc="$merged"
 
     next=$(_py 'import sys,json
@@ -129,6 +148,7 @@ except Exception:
     url="$next"
     pages=$((pages + 1))
   done
+  if [ "$DRY_RUN" = 1 ] && [ -n "$url" ]; then return 1; fi
   echo "$acc"
 }
 
@@ -196,6 +216,10 @@ _classify() {
 # and a large estate can make hundreds of them.
 _assign_role() { # $1=role (name or GUID)  $2=scope  $3=label  $4=display
   local disp="${4:-$1}" result attempt=1
+  if [ "$DRY_RUN" = 1 ]; then
+    _row "PLAN" "$disp @ $2"
+    return 0
+  fi
   _ASSIGN_OK=0; _ASSIGN_ERR=""
   while [ "$attempt" -le 4 ]; do
     result=$(az role assignment create --assignee-object-id "$SP_ID" \
@@ -258,7 +282,12 @@ echo "Onboarding ${#SUB_LIST[@]} subscription(s)."
 
 # ── Step 2: app registration, service principal, secret ──────────────────────
 
-if [ "$VERIFY_ONLY" = "1" ]; then
+# Preview verified offline with CLI substitutes. Live Azure validation pending.
+if [ "$DRY_RUN" = 1 ]; then
+  _head "Preview only"
+  _row "PLAN" "Create or reuse Entra app '$APP_NAME' and its service principal"
+  _row "PLAN" "Append a two-year client secret"
+elif [ "$VERIFY_ONLY" = "1" ]; then
   if [ -z "$ARG_CLIENT_ID" ] || [ -z "$ARG_CLIENT_SECRET" ]; then
     echo "ERROR: --verify-only needs --client-id and --client-secret (no new credential is created)."
     exit 1
@@ -422,7 +451,7 @@ fi
 # everything first lets all of them propagate concurrently.
 
 if [ "$VERIFY_ONLY" != "1" ]; then
-  _head "Assigning roles"
+  if [ "$DRY_RUN" = 1 ]; then _head "Planned roles"; else _head "Assigning roles"; fi
   for SUB in "${SUB_LIST[@]}"; do
     _assign_role "Reader"                 "/subscriptions/$SUB" "subscription/$SUB" "Reader" || \
       echo "            Reader is required for discovery — later checks on this subscription will fail."
@@ -439,6 +468,14 @@ if [ "$VERIFY_ONLY" != "1" ]; then
     fi
     i=$((i + 1))
   done
+fi
+
+if [ "$DRY_RUN" = 1 ]; then
+  echo "Preview only. No changes made. Effective access was not verified."
+  for reason in "${SUB_ERR[@]}" "${ACC_ERR[@]}"; do
+    if [ -n "$reason" ]; then echo "Incomplete preview. Resolve discovery errors first."; exit 2; fi
+  done
+  exit 0
 fi
 
 # ── Step 5: verify as the service principal, in waves ────────────────────────
