@@ -42,7 +42,7 @@ Both scripts work in a single project and are idempotent (existing resources are
 | APIs: storage, cloudresourcemanager, iam, logging; aiplatform and cloudtrace (Agent Runtime); discoveryengine (Gemini); sts and iamcredentials (WIF) | The project | Required by the resources below. |
 | `observabilityConfig` with `observabilityEnabled` and **`sensitiveLoggingEnabled`** on every Gemini Enterprise engine in the location(s) (default `global`), or only `--engine-id` ones | Each engine | Produces the activity logs Straiker reads. Sensitive logging records full prompts and responses, which may include personal data; interactive runs ask before enabling it. |
 | With `--create-sink`: bucket `agent-engine-logs-<project>` (uniform access, `--bucket-location`, default `us-central1`), sinks `agent-engine-gcs-sink` (Agent Runtime) and `gemini-enterprise-gcs-sink` (Gemini), and `roles/storage.objectCreator` on the bucket for each sink's writer identity | The project | Exports both log streams into one bucket. A sink with the same filter and destination is reused instead of duplicated. |
-| `roles/aiplatform.viewer`, `roles/cloudtrace.user` | The project (skipped with `--skip-agent-platform`) | Agent Runtime discovery and traces. |
+| `roles/aiplatform.viewer`, `roles/cloudtrace.user` | The project (skipped with `--skip-agent-platform`) | Agent Runtime discovery and traces. Cloud Trace User also manages trace tasks and scopes. See the optional project role below. |
 | `roles/storage.objectViewer` | The telemetry bucket only | Reads the exported logs. |
 
 **`setup-model-logs.sh`** (Vertex AI model logs)
@@ -183,3 +183,11 @@ its 7 days) the role, then reapply their settings.
 - Straiker docs: https://docs.straiker.ai
 - Google Cloud: [Workload Identity Federation with AWS](https://cloud.google.com/iam/docs/workload-identity-federation-with-other-clouds),
   [Vertex AI request/response logging](https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/request-response-logging).
+
+## Optional narrow trace access for Agent Runtime
+
+For the Agent Runtime setup script, pass `--trace-role-id=TraceRead` to use an existing custom role in the selected project. This option replaces the Cloud Trace User binding on this run. Other grants, including Agent Platform Viewer, stay the same. The [built-in role](https://docs.cloud.google.com/iam/docs/roles-permissions/cloudtrace) also permits changes to tasks and trace scopes.
+
+Ask your project administrator to create a role containing `cloudtrace.traces.get` and, if needed, `cloudtrace.traces.list` only. The setup operator needs `iam.roles.get` on the role and Python 3. Use `--dry-run` with the new flag first. A failed lookup, a disabled role or other permissions stop setup before changes. No automatic fallback occurs.
+
+Pilot in a test project with a dedicated account. Verify the connection, inventory and a known trace before rollout. Role validation checks the definition only. Existing and inherited grants are cumulative. Review those separately and remove broader grants through your IAM process after validation. Keep the same flag on reruns. Omitting it restores the built-in binding on the next apply. No role is removed automatically.

@@ -5,7 +5,7 @@
 #   - GCP Agent Platform (Vertex AI Reasoning Engine / Agent Engine)
 #   - Gemini Enterprise (Discovery Engine assistant "StreamAssist" logs)
 #
-# It creates one service account, grants read-only IAM, optionally creates a
+# It creates one service account, grants discovery IAM roles, optionally creates a
 # shared GCS bucket + Cloud Logging sinks (--create-sink), enables Gemini
 # Enterprise observability on every engine it finds (or only --engine-id ones),
 # optionally configures Workload Identity Federation (WIF), and prints the
@@ -71,6 +71,8 @@ SINK_NAME="agent-engine-gcs-sink"
 # Gemini Enterprise
 SKIP_GEMINI=""
 SKIP_AGENT_PLATFORM=""
+TRACE_ROLE_ID=""
+TRACE_ROLE="roles/cloudtrace.user"
 GEMINI_LOCATION=""            # default resolved to "global" below
 GEMINI_LOCATION_SET=0         # 1 when --gemini-location was passed (suppresses prompt)
 GEMINI_SINK_NAME="gemini-enterprise-gcs-sink"
@@ -107,6 +109,8 @@ Usage:
   Platform scope (default: both):
     --skip-gemini                    do not touch Gemini Enterprise
     --skip-agent-platform            do not touch Agent Platform
+    --trace-role-id=ID               existing project custom role for trace reads only
+                                     (default: roles/cloudtrace.user, includes task and scope management)
 
   GCS log layout (only needed when your sink nests logs under a parent folder):
     --agent-platform-log-root=PATH   folder your sink nests Agent Platform logs under.
@@ -195,6 +199,10 @@ for arg in "$@"; do
     --engine-id=*)                  ENGINE_IDS+=("${arg#*=}") ;;
     --skip-gemini)                  SKIP_GEMINI=1 ;;
     --skip-agent-platform)          SKIP_AGENT_PLATFORM=1 ;;
+    --trace-role-id=*)
+      TRACE_ROLE_ID="${arg#*=}"
+      [[ "$TRACE_ROLE_ID" =~ ^[a-zA-Z0-9_.]{3,64}$ ]] || { echo "Expected a project trace role ID" >&2; exit 2; }
+      ;;
     -h|--help)                      usage; exit 0 ;;
     *) echo "Unknown argument: $arg" >&2; usage; exit 2 ;;
   esac
@@ -379,6 +387,29 @@ fi
 if ! command -v gcloud >/dev/null 2>&1; then
   echo "Error: gcloud CLI not found in PATH" >&2
   exit 1
+fi
+
+# Validate an operator-supplied role before any mutations. Never fall back to
+# the broader built-in role on lookup failure or an unexpected permission.
+if [[ -n "$TRACE_ROLE_ID" ]]; then
+  [[ -z "$SKIP_AGENT_PLATFORM" ]] || die "--trace-role-id needs Agent Platform."
+  TRACE_ROLE="projects/${PROJECT_ID}/roles/${TRACE_ROLE_ID}"
+  command -v python3 >/dev/null 2>&1 || die "--trace-role-id requires python3."
+  trace_definition="$(gcloud iam roles describe "$TRACE_ROLE_ID" --project="$PROJECT_ID" --format=json)" || \
+    die "Unable to read the requested project trace role."
+  if ! printf '%s' "$trace_definition" | python3 -c '
+import json, sys
+role = json.load(sys.stdin)
+grants = set(role.get("includedPermissions") or [])
+valid = (role.get("name") == sys.argv[1] and not role.get("deleted")
+         and role.get("stage") != "DISABLED"
+         and "cloudtrace.traces.get" in grants
+         and grants <= {"cloudtrace.traces.get", "cloudtrace.traces.list"})
+sys.exit(0 if valid else 1)
+' "$TRACE_ROLE"; then
+    die "Expected an enabled project role with cloudtrace.traces.get and optionally cloudtrace.traces.list only."
+  fi
+  echo "Using $TRACE_ROLE. Existing project grants are unchanged."
 fi
 
 # Credential mode: --enable-wif from CLI, or interactive w / k.
@@ -757,7 +788,7 @@ fi
 # Gemini Enterprise reads only from GCS, so it needs no project-level roles.
 if [[ -z "${SKIP_AGENT_PLATFORM}" ]]; then
   echo "[5] Binding IAM roles at ${BIND_TARGET_FLAG}/${BIND_TARGET_ID}..."
-  ROLES=("roles/aiplatform.viewer" "roles/cloudtrace.user")
+  ROLES=("roles/aiplatform.viewer" "$TRACE_ROLE")
   for ROLE in "${ROLES[@]}"; do
     echo "  binding ${ROLE}"
     run_quiet gcloud "$BIND_TARGET_FLAG" add-iam-policy-binding "$BIND_TARGET_ID" \
