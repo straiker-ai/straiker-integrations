@@ -47,7 +47,9 @@ Parameters:
       Gateway IDs only (letters, digits and hyphens), comma-separated without spaces; not ARNs.
     Description: >
       Comma-separated AgentCore gateway IDs (the last part of each gateway ARN), in this account
-      and Region, to protect. At least one.
+      and Region, to protect. At least one. The stack adds the interceptor to each gateway and lets
+      each gateway's service role invoke it, in the interceptor function's resource policy; it does
+      not change the roles.
 
   StraikerApiKey:
     Type: String
@@ -2930,8 +2932,11 @@ Resources:
       SourceAccount: !Ref AWS::AccountId
       SourceArn: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:gateway/*"
 
-  # A gateway invokes its interceptor as its own service role. The attach function attaches this
-  # policy to the role of each gateway it attaches to, and detaches it again.
+  # A gateway invokes its interceptor as its own service role. The attach function grants each named
+  # gateway's role in the interceptor function's resource policy and never attaches this policy; it
+  # is here for a gateway outside the stack (attach it to that gateway's role yourself). An earlier
+  # version attached it to the named gateways' roles: the first update from it detaches it from them.
+  # Its properties stay as they were: a change to its description would replace the policy.
   StraikerInterceptorInvokePolicy:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -2987,16 +2992,23 @@ Resources:
                 Effect: Allow
                 Action: cloudformation:DescribeStacks
                 Resource: !Ref AWS::StackId
-              # Only the invoke policy above can be attached or detached: never one that grants more.
-              - Sid: InvokePolicyOnGatewayRoles
+              # Removes the stack's own invoke policy from a role (an earlier version's attachment, or
+              # one made for a gateway outside the stack, on delete). Nothing can be attached to a role.
+              - Sid: InvokePolicyOffRoles
                 Effect: Allow
-                Action:
-                  - iam:AttachRolePolicy
-                  - iam:DetachRolePolicy
+                Action: iam:DetachRolePolicy
                 Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/*"
                 Condition:
                   ArnEquals:
                     iam:PolicyARN: !Ref StraikerInterceptorInvokePolicy
+              # The interceptor function's resource policy: read it, and remove the statements the stack
+              # added. Adding is allowed only for the named gateways' roles (StraikerAttachGatewaysPolicy).
+              - Sid: InterceptorResourcePolicy
+                Effect: Allow
+                Action:
+                  - lambda:GetPolicy
+                  - lambda:RemovePermission
+                Resource: !GetAtt StraikerInterceptorFunction.Arn
       Tags:
         - Key: straiker:integration
           Value: agentcore-gateway
@@ -3030,18 +3042,26 @@ Resources:
           rather than SDK calls so that every field the service returns is written back, including ones
           newer than the SDK in the Lambda runtime.
 
-          A gateway invokes its interceptor as its own service role, so attaching also attaches the
-          stack's invoke policy (lambda:InvokeFunction on the interceptor, nothing else) to that role,
-          before the gateway is changed; detaching removes it after, unless another attached gateway
-          still uses the role.
+          A gateway invokes its interceptor as its own service role, so attaching first adds one statement
+          to the interceptor function's resource policy for that role (lambda:InvokeFunction, the role ARN as
+          principal), before the gateway is changed; detaching removes it after, unless another attached
+          gateway still uses the role. A customer's IAM role is never changed to grant anything. Each
+          statement id is derived from the role ARN, so adding is idempotent and removing a missing one is not
+          an error, and every retried write is rebuilt from a fresh GetPolicy.
 
-          Deleting detaches the interceptor from every gateway first, then the invoke policy from every role
-          it is attached to, including the role of a gateway deleted before the stack. A FAILED or
-          UPDATE_UNSUCCESSFUL gateway is detached too. If a gateway cannot be detached (AgentCore refuses the
-          update, or the gateway is still UPDATING when the time runs out), the delete fails and names it,
-          after detaching the others and before taking the invoke policy off any role: the stack, its
-          function and its log stay, so no gateway is left calling a deleted function, and deleting the stack
-          again finishes the job once the gateway can be changed.
+          An earlier version attached the stack's invoke policy (lambda:InvokeFunction on the interceptor) to
+          each gateway's role instead. The first update from it adds the function statements, waits for them,
+          and only then detaches that policy from the roles of the gateways the stack attaches or detaches, so
+          no gateway is ever without one of the two. A role the policy was put on for another reason (a gateway
+          managed as code outside this stack) keeps it.
+
+          Deleting detaches the interceptor from every gateway first, then removes every statement the stack
+          added to the function, then the invoke policy from every role it is attached to, so the policy itself
+          can be deleted. A FAILED or UPDATE_UNSUCCESSFUL gateway is detached too. If a gateway cannot be
+          detached (AgentCore refuses the update, or the gateway is still UPDATING when the time runs out), the
+          delete fails and names it, after detaching the others and before removing any statement or policy:
+          the stack, its function and its log stay, so no gateway is left calling a deleted function, and
+          deleting the stack again finishes the job once the gateway can be changed.
 
           Gateways are changed together: every gateway is read, then written, then waited on as a group,
           so a stack covers dozens of gateways within the custom resource's time. Throttling, server and
@@ -3054,9 +3074,11 @@ Resources:
           CloudFormation caps at 4,096 bytes; an answer that would not fit fails with the limit and the number
           of gateways that would.
 
-          Resource properties: InterceptorArn, InvokePolicyArn, GatewayIdentifiers (gateway ids), Region;
-          or Action: Lookup, Returns and GatewayIdentifiers.
+          Resource properties: InterceptorArn, InvokePolicyArn, InvokeGrant (FunctionPolicy; absent in the
+          earlier version), GatewayIdentifiers (gateway ids), Region; or Action: Lookup, Returns and
+          GatewayIdentifiers.
           """
+          import hashlib
           import json
           import re
           import time
@@ -3065,6 +3087,7 @@ Resources:
           import urllib.request
 
           import boto3
+          import botocore.exceptions
           from botocore.auth import SigV4Auth
           from botocore.awsrequest import AWSRequest
 
@@ -3075,18 +3098,53 @@ Resources:
           WAIT_S = 600
 
 
+          class LambdaError(RuntimeError):
+              """A Lambda API error, with its error code ("NetworkError" when the call did not get through)."""
+
+              def __init__(self, code, message):
+                  super().__init__(message)
+                  self.code = code
+
+
           class Api:
-              """GetGateway and UpdateGateway on the AgentCore control plane, as signed REST calls, and
-              the invoke policy on gateway service roles."""
+              """GetGateway and UpdateGateway on the AgentCore control plane, as signed REST calls; the
+              interceptor function's resource policy; and removing an earlier version's invoke policy from
+              gateway service roles (nothing is ever attached to a role)."""
 
               def __init__(self, region, session=None):
                   self.region = region
                   self.session = session or boto3.session.Session()
                   self.host = "bedrock-agentcore-control.%s.amazonaws.com" % region
                   self.iam = self.session.client("iam")
+                  self.aws_lambda = self.session.client("lambda", region_name=region)
 
-              def attach_policy(self, role_arn, policy_arn):
-                  self.iam.attach_role_policy(RoleName=role_arn.rsplit("/", 1)[-1], PolicyArn=policy_arn)
+              def _lambda(self, op, **kw):
+                  try:
+                      return getattr(self.aws_lambda, op)(**kw)
+                  except botocore.exceptions.ClientError as e:
+                      err = e.response.get("Error", {})
+                      raise LambdaError(err.get("Code", ""), "%s: %s %s" % (op, err.get("Code", ""), str(err.get("Message", ""))[:200]))
+                  except botocore.exceptions.BotoCoreError as e:
+                      raise LambdaError("NetworkError", "%s: network error %s" % (op, e))
+
+              def get_policy(self, function_arn):
+                  """(statements, revision id) of the function's resource policy; ([], None) when it has none."""
+                  try:
+                      r = self._lambda("get_policy", FunctionName=function_arn)
+                  except LambdaError as e:
+                      if e.code == "ResourceNotFoundException":
+                          return [], None
+                      raise
+                  return json.loads(r["Policy"]).get("Statement", []), r.get("RevisionId")
+
+              def add_grant(self, function_arn, sid, role_arn, revision):
+                  kw = {"RevisionId": revision} if revision else {}
+                  self._lambda("add_permission", FunctionName=function_arn, StatementId=sid, Action="lambda:InvokeFunction",
+                               Principal=role_arn, **kw)
+
+              def remove_grant(self, function_arn, sid, revision):
+                  kw = {"RevisionId": revision} if revision else {}
+                  self._lambda("remove_permission", FunctionName=function_arn, StatementId=sid, **kw)
 
               def detach_policy(self, role_arn, policy_arn):
                   try:
@@ -3217,7 +3275,83 @@ Resources:
               """A gateway that is FAILED, or not READY in time."""
 
 
-          IAM_PROPAGATION_S = 15
+          # Statements on the interceptor function's resource policy, one per gateway service role.
+          GRANT_PREFIX = "StraikerGatewayRole-"
+          GRANT_PROPAGATION_S = 15  # after adding a statement, before a gateway relies on it
+          # Retried with backoff, each time from a fresh GetPolicy: a revision changed meanwhile, the function
+          # being updated, throttling, a server or network error, a statement already gone.
+          GRANT_RETRYABLE = {"PreconditionFailedException", "ResourceConflictException", "TooManyRequestsException",
+                             "ThrottlingException", "ServiceException", "NetworkError", "ResourceNotFoundException"}
+
+
+          def grant_sid(role_arn: str) -> str:
+              """The statement id for a role: the same for the same ARN, 52 characters of [A-Za-z0-9-]."""
+              return GRANT_PREFIX + hashlib.sha256(role_arn.encode()).hexdigest()[:32]
+
+
+          def grants_role(statement: dict, role_arn: str) -> bool:
+              """True for exactly the statement this stack adds for the role."""
+              principal = statement.get("Principal")
+              aws = principal.get("AWS") if isinstance(principal, dict) else principal
+              return (statement.get("Effect") == "Allow" and aws == role_arn and not statement.get("Condition")
+                      and statement.get("Action") == "lambda:InvokeFunction")
+
+
+          def our_grants(statements) -> list:
+              """The ids of the statements this stack added."""
+              return [s["Sid"] for s in statements if str(s.get("Sid", "")).startswith(GRANT_PREFIX)]
+
+
+          def set_grants(api, function_arn, add_roles, remove_sids, deadline) -> int:
+              """Make the function's resource policy hold one statement for each role in add_roles and none
+              with an id in remove_sids. One write at a time, each with the revision just read, and each
+              retry rebuilt from a fresh GetPolicy. Returns the number of statements added. A policy that
+              does not settle (more writes than twice the statements to change) fails rather than loops."""
+              added = denied = busy = writes = 0
+              most = 2 * (len(add_roles) + len(remove_sids)) + 2
+              while True:
+                  if writes > most or time.time() > deadline:
+                      raise RuntimeError("The interceptor function's resource policy did not settle after %d writes" % writes)
+                  statements, revision = api.get_policy(function_arn)
+                  by_sid = {s.get("Sid"): s for s in statements}
+                  step = None
+                  for role in add_roles:
+                      sid = grant_sid(role)
+                      if sid not in by_sid:
+                          step = ("add", sid, role)
+                      elif not grants_role(by_sid[sid], role):  # the role was deleted and created again: replace
+                          step = ("remove", sid, None)
+                      if step:
+                          break
+                  if step is None:
+                      step = next((("remove", sid, None) for sid in remove_sids if sid in by_sid), None)
+                  if step is None:
+                      return added
+                  kind, sid, role = step
+                  writes += 1
+                  try:
+                      if kind == "add":
+                          api.add_grant(function_arn, sid, role, revision)
+                          added += 1
+                      else:
+                          api.remove_grant(function_arn, sid, revision)
+                  except LambdaError as e:
+                      if e.code == "PolicyLengthExceededException":
+                          raise RuntimeError(
+                              "The interceptor function's resource policy has no room for another gateway service role "
+                              "(Lambda's limit is 20 KB, %d roles granted now). Name gateways with fewer distinct service "
+                              "roles in this stack, and put the rest in another stack." % len(our_grants(statements)))
+                      # A permission just given to this function's role can take minutes to apply.
+                      if e.code == "AccessDeniedException" and denied < PERMISSION_RETRIES - 1 and time.time() + 10 <= deadline:
+                          denied += 1
+                          time.sleep(10)
+                      elif e.code in GRANT_RETRYABLE and busy < THROTTLE_RETRIES - 1 and time.time() + backoff(busy) <= deadline:
+                          time.sleep(0 if e.code == "PreconditionFailedException" else backoff(busy))
+                          busy += 1
+                      else:
+                          raise
+
+
           WRITE_RESERVE_S = 120  # time kept for writing and waiting after the gateways have been read
           # On a new stack the permission to update the named gateways is created just before the first
           # update, and measured on a fresh stack it took longer than a minute to apply: retry for 4.
@@ -3249,10 +3383,12 @@ Resources:
                           return None
 
 
-          def apply(api, gids, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=(), skip=None, changed=None,
+          def apply(api, gids, interceptor_arn, attach, deadline, grants=True, keep_roles=(), skip=None, changed=None,
                     warnings=None):
               """Attach to, or detach from, several gateways together: all are read, then all written, then
-              all waited on. Returns the gateways now in the wanted state.
+              all waited on. Returns the gateways now in the wanted state. With grants, attaching first adds
+              the function statement for each gateway's role, and detaching removes it last, except for
+              keep_roles.
 
               skip(gid, error) -> True passes over a gateway that cannot be changed (deleted, or stuck on
               delete); `changed` collects the gateways written so far, so a caller can undo them."""
@@ -3261,7 +3397,7 @@ Resources:
               # A detach is tried on a gateway whose last update failed too: it must stop calling a function
               # that is about to be deleted.
               accept = ("READY",) if attach else ("READY", "FAILED", "UPDATE_UNSUCCESSFUL")
-              plans, roles = [], set()
+              plans = []
               # Read every gateway, waiting for those not READY as a group, and keep time in hand for the
               # writes, so one stuck gateway cannot use up the time the others need.
               read_by = deadline - min(WRITE_RESERVE_S, max(0.0, deadline - time.time()) / 2)
@@ -3313,13 +3449,14 @@ Resources:
                   role = gateway.get("roleArn")
                   current, wanted = planned(gid, gateway)
                   plans.append((gid, gateway, role, current, wanted))
-              if attach and policy_arn:
+              if attach and grants:
+                  wanted_roles = []
                   for _, _, role, _, _ in plans:
-                      if role and role not in roles:
-                          api.attach_policy(role, policy_arn)  # before any gateway can call the interceptor
-                          roles.add(role)
-                  if any(wanted != current for _, _, _, current, wanted in plans):
-                      time.sleep(IAM_PROPAGATION_S)
+                      if role and role not in wanted_roles:
+                          wanted_roles.append(role)
+                  # Before any gateway can call the interceptor, and before an earlier version's policy comes off.
+                  if set_grants(api, interceptor_arn, wanted_roles, (), deadline):
+                      time.sleep(GRANT_PROPAGATION_S)
               done, written = [], []
               for gid, gateway, role, current, wanted in plans:
                   if wanted == current:
@@ -3344,18 +3481,16 @@ Resources:
                       if warnings is not None:
                           warnings.append(str(e))
                   done.append(gid)
-              if not attach and policy_arn:
-                  for _, _, role, _, _ in plans:
-                      if role and role not in keep_roles and role not in roles:
-                          api.detach_policy(role, policy_arn)
-                          roles.add(role)
+              if not attach and grants:
+                  sids = [grant_sid(role) for _, _, role, _, _ in plans if role and role not in keep_roles]
+                  set_grants(api, interceptor_arn, (), sids, deadline)
               return [g for g in gids if g in done]
 
 
-          def set_interceptor(api, gid, interceptor_arn, attach, deadline, policy_arn=None, keep_roles=()):
+          def set_interceptor(api, gid, interceptor_arn, attach, deadline, grants=True, keep_roles=()):
               """Attach or detach on one gateway. Returns the gateway's service role ARN."""
               role = None
-              apply(api, [gid], interceptor_arn, attach, deadline, policy_arn, keep_roles)
+              apply(api, [gid], interceptor_arn, attach, deadline, grants, keep_roles)
               try:
                   role = with_retries(api.get, deadline, gid).get("roleArn")
               except RuntimeError:
@@ -3477,6 +3612,9 @@ Resources:
               return gone(error)
 
 
+          GRANT_MODE = "FunctionPolicy"  # the attachment's InvokeGrant: statements on the function, not role policies
+
+
           def handle(event, api, region, deadline):
               props = event.get("ResourceProperties") or {}
               kind = event["RequestType"]
@@ -3484,12 +3622,12 @@ Resources:
                   return lookup(event, api, region, kind == "Update" and api.rolling_back(event.get("StackId")), deadline)
               arn, policy = props["InterceptorArn"], props.get("InvokePolicyArn")
               if kind == "Delete":
-                  # Interceptors first, while every gateway can still call its interceptor; then the invoke
-                  # policy, from every role it is on, so the policy itself can be deleted. A gateway already
-                  # deleted is passed over. One still UPDATING when the time runs out fails the delete, after
-                  # the others are detached and before the policy comes off any role: the stack, its function
-                  # and this log are kept, so the gateway keeps a working interceptor until it can be changed
-                  # and the stack is deleted again.
+                  # Interceptors first, while every gateway can still call its interceptor; then the function
+                  # statements this stack added, and the invoke policy from every role it is on, so the policy
+                  # itself can be deleted. A gateway already deleted is passed over. One still UPDATING when the
+                  # time runs out fails the delete, after the others are detached and before any statement or
+                  # policy is removed: the stack, its function and this log are kept, so the gateway keeps a
+                  # working interceptor until it can be changed and the stack is deleted again.
                   stuck = []
 
                   def skip(gid, error):
@@ -3498,13 +3636,14 @@ Resources:
                           return True
                       return delete_skip(gid, error)
 
-                  apply(api, ids(props, region), arn, False, deadline, None, skip=skip)
+                  apply(api, ids(props, region), arn, False, deadline, grants=False, skip=skip)
                   if stuck:
                       for s_ in stuck:
                           print("not detached: %s" % s_)
                       raise RuntimeError("Not detached, so the stack and its interceptor are kept: %s. Delete the stack again "
                                          "once the gateway is READY, or remove the interceptor from it first."
                                          % "; ".join(stuck)[:2500])
+                  set_grants(api, arn, (), our_grants(api.get_policy(arn)[0]), deadline)
                   if policy:
                       for role in api.policy_roles(policy):
                           api.detach_policy(role, policy)
@@ -3512,24 +3651,36 @@ Resources:
               new = ids(props, region)
               if not new:
                   raise ValueError("GatewayIdentifiers is empty: name at least one AgentCore gateway")
-              old_ids = []
+              old_ids, leaving_roles, legacy, old_policy = [], set(), False, None
               tolerate_gone = kind == "Update" and api.rolling_back(event.get("StackId"))
               if kind == "Update":
                   # Detach first: a replaced function's old configuration would hold both points.
                   old_props = event.get("OldResourceProperties") or {}
                   old_arn, old_policy = old_props.get("InterceptorArn", arn), old_props.get("InvokePolicyArn")
+                  legacy = old_props.get("InvokeGrant") != GRANT_MODE  # the earlier version: a policy on each role
                   old_ids = ids(old_props, region)
-                  keep = roles_of(api, new, deadline) if old_policy == policy else set()
+                  keep = roles_of(api, new, deadline) if old_arn == arn else set()
                   leaving = [gid for gid in old_ids if gid not in new or old_arn != arn]
-                  apply(api, leaving, old_arn, False, deadline, old_policy, keep, skip=lambda gid, e: gone(e))
+                  apply(api, leaving, old_arn, False, deadline, grants=not legacy, keep_roles=keep, skip=lambda gid, e: gone(e))
+                  if legacy:
+                      leaving_roles = roles_of(api, leaving, deadline)
               changed = []
               try:
-                  attached = apply(api, new, arn, True, deadline, policy, changed=changed,
+                  attached = apply(api, new, arn, True, deadline, changed=changed,
                                    skip=lambda gid, e: gone(e) and (gid in old_ids or tolerate_gone))
               except Exception:
                   if kind == "Create":  # leave no gateway half-attached by a stack that failed to create
-                      apply(api, changed, arn, False, deadline, policy, skip=lambda gid, e: True)
+                      apply(api, changed, arn, False, deadline, skip=lambda gid, e: True)
                   raise
+              if legacy and old_policy:
+                  # The earlier version put its invoke policy on these roles. Each role still in use now has
+                  # its statement on the function (added and waited for above), so the policy comes off the
+                  # roles of the gateways this stack attaches or has just detached; a role it is on for another
+                  # reason keeps it.
+                  mine = {r.rsplit("/", 1)[-1] for r in roles_of(api, new, deadline) | leaving_roles if r}
+                  for role in api.policy_roles(old_policy):
+                      if role in mine:
+                          api.detach_policy(role, old_policy)
               return {"AttachedGatewayIds": ",".join(attached)}
 
 
@@ -3593,6 +3744,15 @@ Resources:
             Condition:
               StringEquals:
                 iam:PassedToService: bedrock-agentcore.amazonaws.com
+          # One statement per named gateway's service role on the interceptor function, that role as
+          # the principal: no other principal can be granted.
+          - Sid: GrantTheirServiceRoles
+            Effect: Allow
+            Action: lambda:AddPermission
+            Resource: !GetAtt StraikerInterceptorFunction.Arn
+            Condition:
+              StringEquals:
+                lambda:Principal: !Split [",", !GetAtt StraikerGatewayRoleLookup.RoleArns]
 
   StraikerGatewayAttachment:
     Type: Custom::StraikerAgentCoreInterceptor
@@ -3603,6 +3763,7 @@ Resources:
       ServiceToken: !GetAtt StraikerAttachFunction.Arn
       InterceptorArn: !GetAtt StraikerInterceptorFunction.Arn
       InvokePolicyArn: !Ref StraikerInterceptorInvokePolicy
+      InvokeGrant: FunctionPolicy
       GatewayIdentifiers: !Ref GatewayIdentifiers
       Region: !Ref AWS::Region
 
@@ -3672,7 +3833,7 @@ Outputs:
     Description: Alarm that fires when Straiker could not answer.
     Value: !Ref StraikerUnavailableAlarm
   InterceptorInvokePolicyArn:
-    Description: Managed policy that lets a gateway's service role invoke the interceptor (attached for you to each named gateway).
+    Description: Optional managed policy that lets a gateway's service role invoke the interceptor, for a gateway outside this stack. The stack does not attach it; each named gateway's role is granted on the function instead.
     Value: !Ref StraikerInterceptorInvokePolicy
   InterceptorErrorsAlarmName:
     Description: Alarm that fires when the interceptor function itself fails or times out.

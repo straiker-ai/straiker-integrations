@@ -12,6 +12,13 @@ repositories and are only linked from the [catalog](README.md#runtime-integratio
 `straiker-databricks-guardrail`, `apim`, `kong`, `straiker-broker`, `ascend-tunnel`,
 `onprem-installer`, `homebrew-tap`. Do not copy their code here.
 
+One exception: a built runtime template may be published here when its source lives in its own
+repository. `platforms/aws-bedrock/straiker-agentcore-gateway.yaml` is built from
+`gateways/agentcore` in `straiker-ai/artifacts`, where its code, tests and changes are reviewed.
+Only the built template is published here, byte-identical to the source build and listed in the
+release's `SHA256SUMS`. It is never edited here, and none of its code is copied into another file of
+this repository.
+
 This repository is public. Never commit a secret, token, tenant or account ID, internal hostname,
 internal bucket URL or customer data, including in examples and test fixtures. Use placeholders
 such as `<12 digits>` or `https://dbc-1a2b3c4d-5e6f.cloud.databricks.com`.
@@ -23,7 +30,10 @@ Every script or template must:
 1. **Stay generic.** Tenant values (account IDs, external IDs, workspace URLs) are arguments or
    parameters, never constants.
 2. **Never contact Straiker.** It changes the customer's account and prints the values to paste
-   into the console; the customer pastes them.
+   into the console; the customer pastes them. The exception is a built runtime template published
+   under the scope exception above: what `straiker-agentcore-gateway.yaml` installs sends the
+   gateway's tool calls and model calls to Straiker to be checked, and its platform README says
+   exactly what is sent.
 3. **Print the values to paste**, named as the console names its fields, in the console's order.
 4. **Support `--help`, and `--dry-run` when it changes anything.** A dry run prints every change
    and makes none (read-only lookups are fine so the plan shows real IDs). It never shows a secret.
