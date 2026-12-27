@@ -1,0 +1,2711 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Straiker runtime guardrails for Amazon Bedrock AgentCore harness agents (version 0.2.0).
+  Creates a Lambda function that checks each harness invocation's input, every tool call and
+  every tool result with Straiker, and registers it as lifecycle hooks on the harnesses you
+  name. Other hooks on those harnesses are kept. Deleting the stack removes its hooks.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: AgentCore harnesses
+        Parameters:
+          - HarnessIdentifiers
+          - Events
+          - ApplicationName
+      - Label:
+          default: Straiker
+        Parameters:
+          - PayloadMode
+          - RawModeConfirmed
+          - StraikerApiKey
+          - ExistingSecretArn
+          - StraikerDetectUrl
+      - Label:
+          default: When Straiker cannot answer
+        Parameters:
+          - FailOpen
+          - AllowUnreadable
+          - TruncatedPrompt
+          - Truncated
+          - TimeoutMs
+      - Label:
+          default: Final answer (optional, detect only)
+        Parameters:
+          - FinalAnswerMonitor
+      - Label:
+          default: Optional
+        Parameters:
+          - AlarmTopicArn
+          - LogRetentionInDays
+          - ReservedConcurrency
+          - SubnetIds
+          - SecurityGroupIds
+          - PermissionsBoundaryArn
+          - CodeS3Bucket
+          - CodeS3Key
+          - CodeSigningConfigArn
+    ParameterLabels:
+      HarnessIdentifiers:
+        default: Harness IDs
+      StraikerApiKey:
+        default: Straiker API key
+      ExistingSecretArn:
+        default: Existing secret ARN (instead of the key)
+      RawModeConfirmed:
+        default: Raw mode confirmed (your Straiker environment reads harness hooks)
+
+Parameters:
+  HarnessIdentifiers:
+    Type: CommaDelimitedList
+    Default: ""
+    AllowedPattern: "^$|^[A-Za-z][A-Za-z0-9_]{0,39}-[A-Za-z0-9]{10}$"
+    ConstraintDescription: >
+      Harness IDs only (name-XXXXXXXXXX, the last part of each harness ARN), comma-separated
+      without spaces; not ARNs.
+    Description: >
+      Comma-separated AgentCore harness IDs in this account and Region to protect, up to 12 per
+      stack (more with shorter names or shared execution roles; past the limit the stack fails
+      before changing any harness and says how many fit). Leave empty to create only the function
+      and attach it yourself (see the stack's outputs).
+
+  Events:
+    Type: CommaDelimitedList
+    Default: beforeInvocation,beforeToolCall,afterToolCall,afterInvocation
+    AllowedValues: [beforeInvocation, beforeToolCall, afterToolCall, afterInvocation]
+    Description: >
+      Lifecycle events to hook (four of a harness's 20 hooks at most). afterInvocation carries the
+      stop reason and token counts and is always allowed; with PayloadMode raw it is forwarded so
+      Straiker closes each exchange and records its usage.
+
+  PayloadMode:
+    Type: String
+    Default: converted
+    AllowedValues: [converted, raw]
+    Description: >
+      converted (today's default) translates each hook event into a conversation for Straiker and
+      works with a Custom Gateway key. raw forwards each event exactly as AgentCore sent it, for a
+      Straiker environment that reads AgentCore harness hooks, with the key of a custom agent of
+      type Autonomous agent arriving by API. In raw mode the function stops every step whose reply
+      does not show that the event was read, and the StraikerErrors alarm fires.
+
+  RawModeConfirmed:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >
+      Only with PayloadMode raw. true confirms that your Straiker environment reads AgentCore
+      harness hooks (ask your Straiker team). The stack refuses raw without it: on an environment
+      that does not read them, raw mode would stop every step.
+
+  FinalAnswerMonitor:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >
+      true (the default) adds a function that reads each harness's runtime log group (a CloudWatch Logs
+      subscription filter) and sends the agent's final answer to Straiker in the same session.
+      Detect and alert only: it cannot block, and it relies on what AgentCore logs today, not on a
+      documented contract.
+
+  StraikerApiKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >
+      Straiker API key (sk_agt_...) from the Straiker console. Stored in a new AWS Secrets
+      Manager secret. Leave empty to use ExistingSecretArn instead.
+
+  ExistingSecretArn:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^arn:aws[a-zA-Z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:.+$"
+    Description: >
+      Optional. ARN of an existing Secrets Manager secret whose value is the Straiker API key,
+      instead of StraikerApiKey.
+
+  FailOpen:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >
+      What happens when Straiker is unavailable (unreachable, no answer within TimeoutMs, HTTP
+      5xx other than 501, 408, 425 or 429) and when the hook function itself fails or times out:
+      false stops the step (fail closed); true lets it through unchecked. A refused or missing key,
+      and HTTP 501 (Straiker cannot check the traffic as configured), always stop it.
+
+  AllowUnreadable:
+    Type: String
+    Default: "false"
+    AllowedValues: ["false", "true"]
+    Description: >
+      What happens to an event the hook cannot check: a malformed event, a newest message over
+      AgentCore's 64 KiB hook-context limit (nothing of it arrives), or a step Straiker scored
+      nothing in. false stops it; true lets it through unchecked.
+
+  TruncatedPrompt:
+    Type: String
+    Default: deny
+    AllowedValues: [deny, check]
+    Description: >
+      AgentCore cuts each hook context to 64 KiB, dropping a request's older messages first. The
+      caller chooses the messages, and a dropped message still reaches the model, so deny (the
+      default) stops a request whose messages were cut; check checks the newest messages and lets
+      the rest through unchecked.
+
+  Truncated:
+    Type: String
+    Default: check
+    AllowedValues: [check, deny]
+    Description: >
+      Tool calls and tool results over AgentCore's 64 KiB hook-context limit arrive cut to their
+      start. check checks that start (the rest is never seen); deny stops every truncated tool
+      call and result.
+
+  TimeoutMs:
+    Type: Number
+    Default: 10000
+    MinValue: 1000
+    MaxValue: 25000
+    Description: >
+      The most time one hook invocation spends on Straiker, in milliseconds, the key read included.
+      The function's own timeout is 30 seconds and the hooks' timeoutSeconds 35.
+
+  StraikerDetectUrl:
+    Type: String
+    Default: https://api.prod.straiker.ai/api/v3/detect
+    AllowedPattern: "^https://.+$"
+    Description: Straiker Detect API endpoint.
+
+  ApplicationName:
+    Type: String
+    Default: ""
+    MaxLength: 128
+    AllowedPattern: "^[A-Za-z0-9._ -]*$"
+    ConstraintDescription: Letters, digits, spaces, dots, underscores and hyphens only.
+    Description: >
+      Optional. The name Straiker shows for each harness in this stack. Each harness stays its own
+      agent. Leave empty to use each harness's own name.
+
+  AlarmTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional. SNS topic ARN the alarms notify.
+
+  LogRetentionInDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1096, 1827, 2192, 2557, 2922, 3288, 3653]
+    Description: Days to keep the function's logs.
+
+  ReservedConcurrency:
+    Type: Number
+    Default: -1
+    MinValue: -1
+    Description: >
+      Optional. Reserved concurrency for the hook function; -1 for none. When it is exhausted,
+      AgentCore applies the hooks' failure mode (FailOpen) to the steps over the limit.
+
+  SubnetIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: >
+      Optional. Subnets to run the hook function in. Leave empty to run it outside a VPC. In a VPC
+      it needs outbound HTTPS to the Straiker endpoint (NAT gateway or proxy) and to Secrets
+      Manager (NAT or an interface endpoint).
+
+  SecurityGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional. Security groups for the hook function, with SubnetIds.
+
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ""
+    Description: Optional. Permissions boundary for the IAM roles the stack creates.
+
+  CodeS3Bucket:
+    Type: String
+    Default: ""
+    Description: >
+      Optional. S3 bucket, in this Region, holding the release zip. Leave empty to deploy the code
+      that this template carries inline. Required with CodeSigningConfigArn.
+
+  CodeS3Key:
+    Type: String
+    Default: ""
+    Description: Optional. Key of the release zip in CodeS3Bucket (straiker-harness-hook/<version>/straiker-harness-hook-<version>.zip).
+
+  CodeSigningConfigArn:
+    Type: String
+    Default: ""
+    Description: >
+      Optional. Lambda code signing configuration for both functions. Needs the signed release
+      zip in CodeS3Bucket and CodeS3Key.
+
+Rules:
+  RawModeNeedsConfirmation:
+    Assertions:
+      - Assert: !Or
+          - !Equals [!Ref PayloadMode, converted]
+          - !Equals [!Ref RawModeConfirmed, "true"]
+        AssertDescription: >
+          PayloadMode raw needs RawModeConfirmed true. On a Straiker environment that does not read
+          AgentCore harness hooks, raw mode stops every step. Confirm with your Straiker team that
+          yours does, or keep PayloadMode converted.
+  KeyOrSecret:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Not [!Equals [!Ref StraikerApiKey, ""]]
+            - !Equals [!Ref ExistingSecretArn, ""]
+          - !And
+            - !Equals [!Ref StraikerApiKey, ""]
+            - !Not [!Equals [!Ref ExistingSecretArn, ""]]
+        AssertDescription: Provide either StraikerApiKey or ExistingSecretArn, not both.
+  VpcComplete:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Contains [!Ref SubnetIds, ""]
+            - !Contains [!Ref SecurityGroupIds, ""]
+          - !And
+            - !Not [!Contains [!Ref SubnetIds, ""]]
+            - !Not [!Contains [!Ref SecurityGroupIds, ""]]
+        AssertDescription: Provide SubnetIds and SecurityGroupIds together, or neither.
+  S3CodeComplete:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Equals [!Ref CodeS3Bucket, ""]
+            - !Equals [!Ref CodeS3Key, ""]
+          - !And
+            - !Not [!Equals [!Ref CodeS3Bucket, ""]]
+            - !Not [!Equals [!Ref CodeS3Key, ""]]
+        AssertDescription: Provide CodeS3Bucket and CodeS3Key together, or neither.
+  SigningNeedsS3Code:
+    Assertions:
+      - Assert: !Or
+          - !Equals [!Ref CodeSigningConfigArn, ""]
+          - !Not [!Equals [!Ref CodeS3Bucket, ""]]
+        AssertDescription: CodeSigningConfigArn needs the signed zip in CodeS3Bucket and CodeS3Key.
+
+Conditions:
+  CreateSecret: !Equals [!Ref ExistingSecretArn, ""]
+  UseExistingSecret: !Not [!Equals [!Ref ExistingSecretArn, ""]]
+  HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, ""]]
+  InVpc: !Not [!Equals [!Join ["", !Ref SubnetIds], ""]]
+  HasHarnesses: !Not [!Equals [!Join ["", !Ref HarnessIdentifiers], ""]]
+  HasReserved: !Not [!Equals [!Ref ReservedConcurrency, "-1"]]
+  HasBoundary: !Not [!Equals [!Ref PermissionsBoundaryArn, ""]]
+  FailOpenOn: !Equals [!Ref FailOpen, "true"]
+  MonitorOn: !Equals [!Ref FinalAnswerMonitor, "true"]
+  UseS3Code: !Not [!Equals [!Ref CodeS3Bucket, ""]]
+  HasSigning: !Not [!Equals [!Ref CodeSigningConfigArn, ""]]
+
+Resources:
+  StraikerApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: CreateSecret
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [W1030]  # empty values are ruled out by the template's Rules
+    Properties:
+      Description: Straiker API key for the AgentCore harness hook.
+      SecretString: !Ref StraikerApiKey
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerHookLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/straiker/agentcore-harness/${AWS::StackName}/hook"
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerHookRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Runs the Straiker AgentCore harness hook. Writes its logs and reads the Straiker key.
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !If
+        - InVpc
+        - [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"]
+        - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: StraikerHarnessHook
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${StraikerHookLogGroup.Arn}:*"
+              - Sid: StraikerKey
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+              - !If
+                - UseExistingSecret
+                - Sid: StraikerKeyDecrypt
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: "*"
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - !Ref AWS::NoValue
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerHookFunction:
+    Type: AWS::Lambda::Function
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [W1030]  # empty values are ruled out by the template's Rules
+    Properties:
+      Description: Straiker runtime guardrails for AgentCore harness agents (lifecycle hooks), version 0.2.0.
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.lambda_handler
+      MemorySize: 256
+      Timeout: 30
+      Role: !GetAtt StraikerHookRole.Arn
+      ReservedConcurrentExecutions: !If [HasReserved, !Ref ReservedConcurrency, !Ref AWS::NoValue]
+      LoggingConfig:
+        LogGroup: !Ref StraikerHookLogGroup
+        LogFormat: Text
+      VpcConfig: !If
+        - InVpc
+        - SubnetIds: !Ref SubnetIds
+          SecurityGroupIds: !Ref SecurityGroupIds
+        - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          STRAIKER_API_KEY_SECRET_ARN: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+          STRAIKER_DETECT_URL: !Ref StraikerDetectUrl
+          STRAIKER_TIMEOUT_MS: !Ref TimeoutMs
+          FAIL_OPEN: !Ref FailOpen
+          ALLOW_UNREADABLE: !Ref AllowUnreadable
+          TRUNCATED_PROMPT: !Ref TruncatedPrompt
+          TRUNCATED: !Ref Truncated
+          PAYLOAD_MODE: !Ref PayloadMode
+          APPLICATION_NAME: !Ref ApplicationName
+          METRIC_NAMESPACE: Straiker/AgentCoreHarness
+      CodeSigningConfigArn: !If [HasSigning, !Ref CodeSigningConfigArn, !Ref AWS::NoValue]
+      Code: !If
+        - UseS3Code
+        - S3Bucket: !Ref CodeS3Bucket
+          S3Key: !Ref CodeS3Key
+        - ZipFile: |
+            """Straiker runtime guardrail for Amazon Bedrock AgentCore harness agents.
+
+            One AWS Lambda function, registered on a harness as lifecycle hooks (Lambda targets). AgentCore
+            invokes it synchronously and applies the returned ``{"decision": "allow" | "deny", "reason": ...}``:
+
+              beforeInvocation  the messages of the InvokeHarness request, before the agent starts.
+                                deny: the invocation stops (stopReason ``hook_stopped``).
+              beforeToolCall    the tool call the model generated, before the tool runs.
+                                deny: that call is skipped and the agent loop continues.
+              afterToolCall     the tool result, before the model reads it.
+                                deny: the result is kept and the invocation stops (``hook_stopped``).
+              afterInvocation   stop reason and token counts only: allowed without a Straiker call.
+
+            No lifecycle event carries the model's answer, so the agent's final answer is not checked here.
+
+            Two payload modes (PAYLOAD_MODE):
+
+              converted (default)  each event is sent to the Straiker v3 Detect API as one conversation turn
+                                   (user text, assistant ``tool_use`` and user ``tool_result`` blocks), under
+                                   the harness's session id. Works with a Custom Gateway key.
+              raw                  each event is forwarded exactly as AgentCore sent it, and the Straiker
+                                   backend reads it: tool naming, scoring each resent message once per
+                                   session, truncation reported as a coverage gap. Needs a key for a custom
+                                   agent of type Autonomous agent arriving by API, and a Straiker backend that
+                                   reads the harness payload. ``after_invocation`` is forwarded too (it closes
+                                   the exchange in Straiker) and always answered ``allow``. A backend that reads
+                                   harness hooks reports ``events_scored`` and ``events_replayed`` at the top
+                                   level of its reply. One that does not answers ``allow`` with neither, which
+                                   would turn every check off without a sign, so in raw mode a reply without
+                                   both is denied (and counted in StraikerErrors), whatever FAIL_OPEN and
+                                   ALLOW_UNREADABLE say.
+
+            In both modes one InvokeHarness session is one Straiker session.
+
+            Four conditions are kept apart:
+              Straiker unavailable  connection error, timeout, HTTP 5xx other than 501, 408, 425 or 429, or a
+                                    reply without a decision: FAIL_OPEN decides (deny by default).
+              Straiker refused      any other HTTP status (a wrong or revoked key), HTTP 501 (Straiker cannot
+                                    check this traffic as configured, which no retry changes), or no key:
+                                    always denied.
+              Unreadable            an event the hook cannot read, or one with nothing left to check (the
+                                    newest message alone was over AgentCore's 64 KiB cap), or a turn Straiker
+                                    scored nothing in (events_scored and events_replayed both 0):
+                                    ALLOW_UNREADABLE decides (deny by default).
+              Not read (raw mode)   a reply without events_scored and events_replayed at its top level: the
+                                    backend does not read harness hooks. Always denied.
+              Truncated             AgentCore cut the context to 64 KiB. A cut beforeInvocation is denied
+                                    (TRUNCATED_PROMPT=deny, the default): the caller chooses the messages, and
+                                    text in a dropped older one reaches the model unchecked. A cut tool call or
+                                    result is checked from what arrived (TRUNCATED=check, the default) or
+                                    denied (TRUNCATED=deny).
+            The hook's own failureMode (set on the harness) covers the function failing or timing out.
+
+            Environment:
+
+              STRAIKER_API_KEY_SECRET_ARN  Secrets Manager secret holding the Straiker key (sk_agt_...)
+              STRAIKER_API_KEY             the key itself (tests and local runs only)
+              STRAIKER_DETECT_URL          default https://api.prod.straiker.ai/api/v3/detect
+              STRAIKER_TIMEOUT_MS          default 10000 (1000 to 25000): the most time one invocation spends
+                                           on Straiker, the key read included. Always ends at least 1.5 s
+                                           before the function's own timeout
+              FAIL_OPEN                    "true": allow events, unchecked, when Straiker is unavailable
+              ALLOW_UNREADABLE             "true": allow unreadable events, unchecked
+              TRUNCATED_PROMPT             beforeInvocation: "deny" (default) or "check"
+              TRUNCATED                    tool calls and results: "check" (default) or "deny"
+              APPLICATION_NAME             name Straiker shows for the harness; default: the harness name
+              APPLICATION_NAME_BY_HARNESS  optional JSON {"<harness id, name or ARN>": "<name>"}
+              PAYLOAD_MODE                 "converted" (default) or "raw", see above
+              RESULT_SCAN                  converted mode: "pair" (default) re-sends the call beside its
+                                           result; "single": the result alone
+              MAX_RESULT_CHARS             tool-result text sent to Straiker, default 100000
+              METRIC_NAMESPACE             CloudWatch namespace, default Straiker/AgentCoreHarness
+              DEBUG_EVENTS                 "true" logs every raw hook event, prompts and tool data included.
+                                           For capturing events in a test account only; never in production
+            """
+            from __future__ import annotations
+
+            import http.client
+            import json
+            import os
+            import re
+            import time
+            import urllib.parse
+
+            VERSION = "0.2.0"
+
+
+            def _flag(name: str, default: str = "false") -> bool:
+                return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+            def _choice(name: str, default: str, allowed: tuple) -> str:
+                value = os.environ.get(name, default).strip().lower()
+                return value if value in allowed else default
+
+
+            def _int_env(name: str, default: int, low: int, high: int) -> int:
+                try:
+                    value = int(float(os.environ.get(name, default)))
+                except (TypeError, ValueError, OverflowError):
+                    value = default
+                return max(low, min(high, value))
+
+
+            DETECT_URL = os.environ.get("STRAIKER_DETECT_URL", "https://api.prod.straiker.ai/api/v3/detect")
+            TIMEOUT_S = _int_env("STRAIKER_TIMEOUT_MS", 10000, 1000, 25000) / 1000.0
+            MAX_RESULT_CHARS = _int_env("MAX_RESULT_CHARS", 100000, 1000, 2000000)
+            NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Straiker/AgentCoreHarness")
+            FUNCTION_NAME = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "local")
+            FAIL_OPEN = _flag("FAIL_OPEN")
+            ALLOW_UNREADABLE = _flag("ALLOW_UNREADABLE")
+            DEBUG_EVENTS = _flag("DEBUG_EVENTS")
+            TRUNCATED = _choice("TRUNCATED", "check", ("check", "deny"))  # tool calls and results
+            TRUNCATED_PROMPT = _choice("TRUNCATED_PROMPT", "deny", ("deny", "check"))  # beforeInvocation
+            RESULT_SCAN = _choice("RESULT_SCAN", "pair", ("pair", "single"))
+            PAYLOAD_MODE = _choice("PAYLOAD_MODE", "converted", ("converted", "raw"))
+            MAX_REASON = 1024  # AgentCore keeps at most 1,024 characters of a hook's reason
+            DEADLINE_MARGIN_S = 1.5
+            KEY_TTL_S = 300
+            OUTAGE_STATUSES = (408, 425, 429)  # with 5xx: Straiker unavailable for now. Any other status: refused
+            # Well formed, but Straiker cannot check this traffic as configured (say, raw events with a key
+            # whose integration names no agent): refused, never an outage, so FAIL_OPEN does not let it through.
+            NOT_IMPLEMENTED = 501
+
+            DEFAULT_BLOCK_TEXT = "Blocked by your organization's security policy."
+            UNAVAILABLE_TEXT = "The Straiker security check could not be completed, so this step was stopped."
+            REFUSED_TEXT = "The Straiker security check refused the request (check the Straiker API key), so this step was stopped."
+            CANNOT_CHECK_TEXT = ("The Straiker security check cannot check this step as configured (check the Straiker key and "
+                                 "the payload mode), so this step was stopped.")
+            NO_KEY_TEXT = "The Straiker API key could not be read, so this step was stopped."
+            UNREADABLE_TEXT = "This step could not be read for the Straiker security check, so it was stopped."
+            TRUNCATED_TEXT = "This step was too large for the Straiker security check, so it was stopped."
+            UNSCORED_TEXT = "The Straiker security check could not assess this step, so it was stopped."
+            NOT_READ_TEXT = ("The Straiker security check did not read this step (raw payload mode needs a Straiker "
+                             "environment that reads AgentCore harness hooks), so it was stopped.")
+
+            EVENTS = ("before_invocation", "before_tool_call", "after_tool_call", "after_invocation")
+
+
+            def _app_name(value) -> str:
+                """Names go in an HTTP header: letters, digits, `.`, `_`, `-` and spaces."""
+                return re.sub(r"[^A-Za-z0-9._ -]", "-", str(value or "")).strip()[:128]
+
+
+            APPLICATION_NAME = _app_name(os.environ.get("APPLICATION_NAME", ""))
+            try:
+                NAME_BY_HARNESS = json.loads(os.environ.get("APPLICATION_NAME_BY_HARNESS") or "{}")
+                NAME_BY_HARNESS = NAME_BY_HARNESS if isinstance(NAME_BY_HARNESS, dict) else {}
+            except ValueError:
+                NAME_BY_HARNESS = {}
+
+            _key: dict = {}
+            _conn: http.client.HTTPConnection | None = None
+            _budget: dict = {"deadline": None}
+            # (harness ARN, session id, toolUseId) -> [time, toolInput, denied] from beforeToolCall:
+            # afterToolCall carries no input. Best effort: it helps only when the same warm container handled
+            # both events. Keyed by harness and session as well as the id, because one warm container serves
+            # many sessions and some models repeat ids across sessions.
+            _tool_inputs: dict = {}
+            _TOOL_INPUTS_MAX = 512
+            _TOOL_INPUT_TTL_S = 900
+
+
+            class Unreadable(Exception):
+                """An event the hook cannot read: ALLOW_UNREADABLE decides."""
+
+
+            class Unavailable(Exception):
+                """Straiker gave no decision: FAIL_OPEN decides."""
+
+
+            class Refused(Exception):
+                """Straiker refused the check: always denied, with text as the reason."""
+
+                def __init__(self, message, text=None):
+                    super().__init__(message)
+                    self.text = text or REFUSED_TEXT
+
+
+            class NoKey(Refused):
+                """No Straiker key to send: always denied."""
+
+
+            # ------------------------------------------------------------------ Straiker
+
+            def _api_key() -> str:
+                """The key, re-read every KEY_TTL_S so a rotated secret takes effect. A failed re-read keeps
+                the cached key; with no key at all, NoKey."""
+                if _key.get("value") and time.time() - _key["at"] < KEY_TTL_S:
+                    return _key["value"]
+                value = os.environ.get("STRAIKER_API_KEY", "").strip()
+                secret = os.environ.get("STRAIKER_API_KEY_SECRET_ARN")
+                if not value and secret:
+                    try:
+                        import boto3  # in the Lambda runtime; imported here so the tests need no AWS SDK
+                        from botocore.config import Config
+
+                        client = boto3.client("secretsmanager", config=Config(
+                            connect_timeout=1, read_timeout=1, retries={"total_max_attempts": 2, "mode": "standard"}))
+                        value = str(client.get_secret_value(SecretId=secret)["SecretString"]).strip()
+                    except Exception as exc:
+                        if _key.get("value"):
+                            _key["at"] = time.time() - KEY_TTL_S + 30  # try again in 30 seconds
+                            return _key["value"]
+                        raise NoKey("Straiker key could not be read: %s" % type(exc).__name__)
+                if not value:
+                    raise NoKey("no Straiker key is configured")
+                _key.update(value=value, at=time.time())
+                return value
+
+
+            def _header_value(value) -> str:
+                return re.sub(r"[^\x20-\x7e]", "?", str(value))[:512]
+
+
+            def _remaining(deadline: float) -> float:
+                left = deadline - time.monotonic()
+                if left <= 0.05:
+                    raise Unavailable("timeout: the Straiker check ran out of time")
+                return left
+
+
+            def _post_detect(payload: dict, headers: dict) -> dict:
+                """POST to Straiker over one kept-alive connection within the invocation's deadline. Raises
+                Unavailable, Refused, NoKey or Unreadable (a turn that cannot be serialized)."""
+                global _conn
+                deadline = _budget.get("deadline") or (time.monotonic() + TIMEOUT_S)
+                try:
+                    data = json.dumps(payload, separators=(",", ":")).encode()
+                except (TypeError, ValueError, RecursionError) as exc:
+                    raise Unreadable("the turn cannot be serialized: %s" % type(exc).__name__)
+                url = urllib.parse.urlsplit(DETECT_URL)
+                hdrs = {k: _header_value(v) for k, v in
+                        {"Authorization": "Bearer " + _api_key(), "Content-Type": "application/json", **headers}.items()}
+                for attempt in (1, 2):
+                    reused = _conn is not None
+                    try:
+                        if _conn is None:
+                            cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+                            _conn = cls(url.hostname, url.port, timeout=_remaining(deadline))
+                        _conn.timeout = _remaining(deadline)
+                        if _conn.sock is not None:
+                            _conn.sock.settimeout(_conn.timeout)
+                        _conn.request("POST", url.path or "/", body=data, headers=hdrs)
+                        sock = _conn.sock
+                        sock.settimeout(_remaining(deadline))
+                        resp = _conn.getresponse()
+                        chunks = []
+                        while not resp.isclosed():
+                            sock.settimeout(_remaining(deadline))
+                            chunk = resp.read1(65536)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                        raw = b"".join(chunks)
+                    except (http.client.HTTPException, OSError, Unavailable) as exc:
+                        # A kept-alive connection the server closed fails on first use: retry that once on a
+                        # new connection. Never retry a timeout, which would only wait longer.
+                        if _conn is not None:
+                            _conn.close()
+                        _conn = None
+                        timed_out = isinstance(exc, (TimeoutError, Unavailable))
+                        if attempt == 2 or not reused or timed_out:
+                            raise exc if isinstance(exc, Unavailable) else Unavailable("%s: %s" % (type(exc).__name__, str(exc)[:120]))
+                        continue
+                    if resp.status == 200:
+                        try:
+                            return json.loads(raw)
+                        except (ValueError, RecursionError):
+                            raise Unavailable("Straiker's reply is not JSON")
+                    if resp.status == NOT_IMPLEMENTED:
+                        raise Refused("Straiker answered HTTP 501, it cannot check this traffic as configured: %s"
+                                      % _detail(raw), CANNOT_CHECK_TEXT)
+                    if resp.status >= 500 or resp.status in OUTAGE_STATUSES:
+                        raise Unavailable("Straiker answered HTTP %d" % resp.status)
+                    raise Refused("Straiker answered HTTP %d" % resp.status)
+                raise Unavailable("unreachable")
+
+
+            def _detail(raw: bytes) -> str:
+                """The reason in an error reply (its ``detail``), cut and printable, for the log line."""
+                try:
+                    doc = json.loads(raw)
+                    text = doc.get("detail") if isinstance(doc, dict) else None
+                except (ValueError, RecursionError):
+                    text = None
+                text = text if isinstance(text, str) else raw[:300].decode("utf-8", "replace")
+                return re.sub(r"[^\x20-\x7e]", "?", text)[:300]
+
+
+            def _word(value):
+                return value.strip().lower() if isinstance(value, str) else value
+
+
+            def verdict(answer) -> tuple:
+                """(deny, reason) from either reply shape: the flat verdict (``action``, ``blocked_by``,
+                ``block_message``, ``turn_id`` at the top level) or the gateway reply (``hookSpecificOutput``
+                and a ``straiker`` object).
+
+                Any block signal denies, in any letter case: a top-level ``action`` of ``block``, a non-empty
+                top-level ``blocked_by``, ``hookSpecificOutput.permissionDecision`` ``deny``, a ``straiker``
+                action of ``block`` or a non-empty ``straiker.blocked_by``. Otherwise the reply must carry a
+                known allowing decision (``allow``, ``detect``); an unknown or missing one is no decision,
+                which the fail policy settles. The reason is ``block_message``, else ``stopReason``."""
+                if not isinstance(answer, dict):
+                    raise Unavailable("Straiker's reply is not an object")
+                hso = answer.get("hookSpecificOutput")
+                decision = _word(hso.get("permissionDecision")) if isinstance(hso, dict) else None
+                s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
+                top, nested = _word(answer.get("action")), _word(s.get("action"))
+                reason = answer.get("block_message") or answer.get("stopReason")
+                reason = reason if isinstance(reason, str) and reason.strip() else None
+                if decision == "deny" or "block" in (top, nested) or answer.get("blocked_by") or s.get("blocked_by"):
+                    return True, reason
+                if (decision is not None and decision != "allow") \
+                        or any(a is not None and a not in ("allow", "detect") for a in (top, nested)):
+                    raise Unavailable("Straiker's reply has an unknown decision")
+                if decision is None and top is None and nested is None:
+                    raise Unavailable("Straiker's reply has no decision")
+                return False, reason
+
+
+            def _counts(src: dict):
+                counts = [src.get("events_scored"), src.get("events_replayed")]
+                if all(isinstance(c, int) and not isinstance(c, bool) for c in counts):
+                    return counts[0], counts[1]
+                return None
+
+
+            def read_sign(answer: dict):
+                """(scored, replayed) at the top level of the reply: the sign that the backend read the harness
+                hook as AgentCore sent it. None when either is missing or not an integer, which in raw mode
+                means the backend does not read harness hooks."""
+                return _counts(answer)
+
+
+            def _events(answer: dict):
+                """(scored, replayed) when the reply reports both as integers, at the top level (the flat
+                verdict) or in the ``straiker`` object (the gateway reply), else None (not reported)."""
+                s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
+                return _counts(answer) or _counts(s)
+
+
+            def check(payload: dict, headers: dict, log: dict) -> tuple:
+                """Send one turn to Straiker. Returns (deny, reason) after applying the fail policies."""
+                t0 = time.monotonic()
+
+                def took():
+                    log["straiker_ms"] = round((time.monotonic() - t0) * 1000)
+
+                try:
+                    answer = _post_detect(payload, headers)
+                    deny, reason = verdict(answer)
+                except Unreadable as exc:
+                    took()
+                    return unreadable(log, str(exc))
+                except NoKey as exc:
+                    took()
+                    log.update(error=str(exc), decision="deny-no-key")
+                    return True, NO_KEY_TEXT
+                except Refused as exc:
+                    took()
+                    log.update(error=str(exc), decision="deny-refused")
+                    return True, exc.text
+                except Exception as exc:  # Unavailable, or anything unexpected while asking Straiker: one policy
+                    took()
+                    log.update(error="%s: %s" % (type(exc).__name__, str(exc)[:160]),
+                               decision="allow-fail-open" if FAIL_OPEN else "deny-unavailable")
+                    return (False, "") if FAIL_OPEN else (True, UNAVAILABLE_TEXT)
+                took()
+                s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
+
+                def either(key):
+                    value = answer.get(key)
+                    return value if value not in (None, "", []) else s.get(key, value)
+                log.update(decision="deny" if deny else "allow", action=either("action"), controls=either("controls"),
+                           blocked_by=either("blocked_by"), turn_id=either("turn_id"),
+                           events_scored=either("events_scored"), events_replayed=either("events_replayed"))
+                if deny:
+                    return True, reason or DEFAULT_BLOCK_TEXT
+                if PAYLOAD_MODE == "raw":
+                    # Raw mode is only as good as the backend's reading of the hook event. A backend that
+                    # cannot read harness hooks answers allow without the read sign: stop, and say why. Not a
+                    # fail-open case: Straiker answered, and the answer says the event went unread.
+                    counts = read_sign(answer)
+                    if counts is None:
+                        log.update(decision="deny-not-read",
+                                   error="raw mode: the reply has no events_scored and events_replayed at its top level, so the "
+                                         "Straiker backend does not read AgentCore harness hooks (or the key is not an Autonomous "
+                                         "agent key); the step is denied")
+                        return True, NOT_READ_TEXT
+                else:
+                    counts = _events(answer)
+                if counts == (0, 0):
+                    # Straiker read nothing in a turn that has content: not an allowed turn.
+                    return unreadable(log, "Straiker scored no events in the turn", UNSCORED_TEXT, "unscored")
+                return False, ""
+
+
+            def unreadable(log: dict, why: str, text: str = UNREADABLE_TEXT, kind: str = "unreadable") -> tuple:
+                log.update(error=kind + ": " + why, decision=("allow-" if ALLOW_UNREADABLE else "deny-") + kind)
+                return (False, "") if ALLOW_UNREADABLE else (True, text)
+
+
+            # ------------------------------------------------------------------ names
+
+            def harness_name(arn) -> str:
+                """``arn:...:harness/MyHarness-UuFdkQoXSL`` -> ``MyHarness``."""
+                tail = str(arn or "").rsplit("/", 1)[-1]
+                if "-" in tail:
+                    head, suffix = tail.rsplit("-", 1)
+                    if head and len(suffix) == 10 and suffix.isalnum():
+                        return head
+                return tail or "agentcore-harness"
+
+
+            def harness_id(arn):
+                """``arn:...:harness/MyHarness-UuFdkQoXSL`` -> ``MyHarness-UuFdkQoXSL``, the harness's own AWS ID,
+                or None when the ARN has none that can go in a header. It tells two harnesses with the same name
+                apart, and the final-answer monitor sends the same one."""
+                m = re.match(r"^arn:[^:]+:bedrock-agentcore:[^:]*:[^:]*:harness/([A-Za-z0-9_-]{1,128})$", str(arn or ""))
+                return m.group(1) if m else None
+
+
+            def explicit_application(arn):
+                """The application name set in the function's settings for this harness, or None."""
+                arn = str(arn or "")
+                tail = arn.rsplit("/", 1)[-1]
+                for k in (arn, tail, harness_name(arn)):
+                    if k and isinstance(NAME_BY_HARNESS.get(k), str) and _app_name(NAME_BY_HARNESS[k]):
+                        return _app_name(NAME_BY_HARNESS[k])
+                return APPLICATION_NAME or None
+
+
+            def application_for(arn) -> str:
+                arn = str(arn or "")
+                tail = arn.rsplit("/", 1)[-1]
+                for k in (arn, tail, harness_name(arn)):
+                    if k and isinstance(NAME_BY_HARNESS.get(k), str) and _app_name(NAME_BY_HARNESS[k]):
+                        return _app_name(NAME_BY_HARNESS[k])
+                return APPLICATION_NAME or _app_name(harness_name(arn)) or "agentcore-harness"
+
+
+            def _server(value: str) -> str:
+                """An MCP server name with no double underscore (Straiker splits mcp__<server>__<tool> on it)."""
+                return re.sub(r"_{2,}", "_", str(value or "")).strip("_") or "server"
+
+
+            BUILTIN_NAMES = {"web_fetch": "WebFetch"}  # the name Straiker's integrations use for the same tool
+
+
+            def tool_name(name: str, tool_type: str) -> str:
+                """The name the tool is filed under in Straiker.
+
+                AgentCore Gateway tools (``<target>___<tool>``) and remote MCP tools are MCP tools:
+                ``mcp__<server>__<tool>``; inline functions are tools of the ``inline-functions`` server;
+                built-in tools keep their names (``web_fetch`` is ``WebFetch``)."""
+                name = str(name or "") or "tool"
+                if name.startswith("mcp__"):
+                    return name
+                if "___" in name:
+                    server, _, tool = name.partition("___")
+                    return "mcp__%s__%s" % (_server(server), tool or name)
+                if tool_type == "agentcore_gateway":
+                    return "mcp__agentcore-gateway__%s" % name
+                if tool_type == "remote_mcp":
+                    return "mcp__remote-mcp__%s" % name
+                if tool_type == "inline_function":
+                    return "mcp__inline-functions__%s" % name
+                return BUILTIN_NAMES.get(name, name)
+
+
+            # ------------------------------------------------------------------ content
+
+            def _is_marker(value) -> bool:
+                return isinstance(value, dict) and value.get("truncated") is True and "preview" in value
+
+
+            _TEXT_FIELD = re.compile(r'"text"\s*:\s*"')
+
+
+            def _json_string_prefix(s: str, i: int) -> str:
+                """Decode the JSON string that starts at s[i] (just after its opening quote), stopping at its
+                closing quote or at the end of a cut-off preview."""
+                out, n = [], len(s)
+                while i < n:
+                    c = s[i]
+                    if c == '"':
+                        break
+                    if c != "\\":
+                        out.append(c)
+                        i += 1
+                        continue
+                    if i + 1 >= n:
+                        break
+                    e = s[i + 1]
+                    if e == "u":
+                        if i + 6 > n:
+                            break
+                        try:
+                            out.append(chr(int(s[i + 2:i + 6], 16)))
+                        except ValueError:
+                            pass
+                        i += 6
+                        continue
+                    out.append({"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f"}.get(e, e))
+                    i += 2
+                return "".join(out)
+
+
+            def preview_text(preview) -> str:
+                """The readable text of a truncation marker's preview: a prefix of the serialized field."""
+                preview = str(preview or "")
+                try:
+                    return result_text(json.loads(preview), MAX_RESULT_CHARS)
+                except ValueError:
+                    pass
+                texts = [_json_string_prefix(preview, m.end()) for m in _TEXT_FIELD.finditer(preview)]
+                return "\n".join(texts) if texts else preview
+
+
+            def result_text(value, room: int = MAX_RESULT_CHARS) -> str:
+                """Any tool result shape (AgentCore's toolResult object, Converse content, string, JSON) ->
+                capped text."""
+                if _is_marker(value):
+                    text = preview_text(value.get("preview"))
+                elif isinstance(value, str):
+                    text = value
+                elif isinstance(value, dict) and isinstance(value.get("content"), (list, str)):
+                    text = result_text(value["content"], room)
+                elif isinstance(value, list):
+                    parts = []
+                    for item in value:
+                        if isinstance(item, dict) and "text" in item:
+                            parts.append(str(item["text"]))
+                        elif isinstance(item, dict) and "json" in item:
+                            parts.append(json.dumps(item["json"], default=str))
+                        elif isinstance(item, dict) and len(item) == 1:
+                            parts.append("[%s content]" % next(iter(item)))
+                        elif isinstance(item, str):
+                            parts.append(item)
+                        else:
+                            parts.append(json.dumps(item, default=str))
+                    text = "\n".join(parts)
+                elif value is None:
+                    text = ""
+                else:
+                    text = json.dumps(value, default=str)
+                return text[:max(room, 0)]
+
+
+            def _result_is_error(value) -> bool:
+                return isinstance(value, dict) and (value.get("isError") is True or value.get("status") == "error")
+
+
+            def blocks(content) -> list:
+                """Converse content blocks (as InvokeHarness messages carry them) -> Detect blocks."""
+                if isinstance(content, str):
+                    return [{"type": "text", "text": content}] if content else []
+                out = []
+                for item in content if isinstance(content, list) else []:
+                    if not isinstance(item, dict):
+                        continue
+                    if "text" in item:
+                        if str(item["text"]):
+                            out.append({"type": "text", "text": str(item["text"])})
+                    elif "toolUse" in item and isinstance(item["toolUse"], dict):
+                        tu = item["toolUse"]
+                        out.append({"type": "tool_use", "id": str(tu.get("toolUseId", "")), "name": str(tu.get("name", "tool")),
+                                    "input": tu.get("input") if isinstance(tu.get("input"), dict) else {"input": tu.get("input")}})
+                    elif "toolResult" in item and isinstance(item["toolResult"], dict):
+                        tr = item["toolResult"]
+                        out.append({"type": "tool_result", "tool_use_id": str(tr.get("toolUseId", "")),
+                                    "content": [{"type": "text", "text": result_text(tr.get("content"))}],
+                                    "is_error": tr.get("status") == "error"})
+                    elif "reasoningContent" in item:
+                        continue  # the model's own reasoning from an earlier turn: not caller input
+                    elif len(item) == 1:
+                        out.append({"type": "text", "text": "[%s content]" % next(iter(item))})
+                return out
+
+
+            def call_key(event: dict):
+                """The key a tool call is remembered under: its harness, its session and its toolUseId. The id
+                alone is not enough: some models repeat ids in separate sessions (``functions.shell:0`` in
+                both of two sessions, observed), and one warm container serves many sessions. None, so nothing
+                is remembered, when the event has no session or no toolUseId."""
+                ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+                session, tid = str(event.get("sessionId") or ""), str(ctx.get("toolUseId") or "")
+                if not (session and tid):
+                    return None
+                return str(event.get("harnessArn") or ""), session, tid
+
+
+            def _remember_input(key, tool_input) -> None:
+                if key is None:
+                    return
+                now = time.time()
+                if len(_tool_inputs) >= _TOOL_INPUTS_MAX:
+                    for k in [k for k, v in _tool_inputs.items() if now - v[0] > _TOOL_INPUT_TTL_S] or [next(iter(_tool_inputs))]:
+                        _tool_inputs.pop(k, None)
+                _tool_inputs[key] = [now, tool_input, False]
+
+
+            def _mark_denied(key) -> None:
+                """Remember a call this container denied (raw mode keeps no input, only this)."""
+                if key is None:
+                    return
+                if key not in _tool_inputs:
+                    _remember_input(key, None)
+                _tool_inputs[key][2] = True
+
+
+            def _recall(key):
+                """(toolInput or None, denied) for a call this container saw on beforeToolCall."""
+                hit = _tool_inputs.pop(key, None) if key is not None else None
+                if hit and time.time() - hit[0] <= _TOOL_INPUT_TTL_S:
+                    return hit[1], hit[2]
+                return None, False
+
+
+            def _tool_input(value):
+                if _is_marker(value):
+                    return {"truncated_preview": str(value.get("preview", ""))}
+                if isinstance(value, dict):
+                    return value
+                return {} if value is None else {"input": value}
+
+
+            # ------------------------------------------------------------------ events
+
+            def turn_for(event: dict, log: dict):
+                """The Detect turn for one hook event, or None when the event has nothing to check."""
+                kind = event.get("event")
+                ctx = event.get("context")
+                if not isinstance(ctx, dict):
+                    raise Unreadable("the event has no context object")
+                session = str(event.get("sessionId") or event.get("hookEventId") or "agentcore-harness")
+
+                if kind == "before_invocation":
+                    messages = ctx.get("messages")
+                    if not isinstance(messages, list):
+                        raise Unreadable("before_invocation without a messages list")
+                    msgs = []
+                    for m in messages:
+                        if isinstance(m, dict):
+                            b = blocks(m.get("content"))
+                            if b:
+                                msgs.append({"role": "assistant" if m.get("role") == "assistant" else "user", "content": b})
+                    if not msgs:
+                        if ctx.get("truncated") is True:
+                            raise Unreadable("the newest message alone is over AgentCore's hook context limit")
+                        return None
+                    return {"messages": msgs, "session_id": session}
+
+                if kind in ("before_tool_call", "after_tool_call"):
+                    raw_name, tool_type = str(ctx.get("toolName") or ""), str(ctx.get("toolType") or "")
+                    if not raw_name:
+                        raise Unreadable("tool event without a toolName")
+                    name = tool_name(raw_name, tool_type)
+                    log.update(tool=raw_name, tool_type=tool_type)
+                    tid = str(ctx.get("toolUseId") or "toolu_" + str(event.get("hookEventId") or "unknown"))
+                    tools = [{"name": name, "description": "AgentCore harness %s tool %s" % (tool_type or "unknown", raw_name),
+                              "input_schema": {"type": "object"}}]
+                    if kind == "before_tool_call":
+                        tool_input = _tool_input(ctx.get("toolInput"))
+                        _remember_input(call_key(event), tool_input)
+                        use = {"type": "tool_use", "id": tid, "name": name, "input": tool_input}
+                        return {"messages": [{"role": "assistant", "content": [use]}], "tools": tools, "session_id": session}
+                    recalled, denied = _recall(call_key(event))
+                    if denied:
+                        # This hook denied the call on beforeToolCall, so it never ran: the result is the
+                        # harness's own error carrying the deny reason. Checking it would re-send the denied
+                        # input and stop the invocation, where a skipped call should let the agent go on.
+                        log["result_of_denied_call"] = True
+                        return None
+                    result = ctx.get("toolResult")
+                    text = result_text(result)
+                    error = ctx.get("error")
+                    if error:
+                        text = (text + "\n" if text else "") + "Error: " + str(error)[:2000]
+                    is_error = bool(error) or _result_is_error(result)
+                    if RESULT_SCAN == "pair":
+                        # A result is assessed with the call that produced it, so the call is sent again under
+                        # its own id beside the result.
+                        rid = tid + "_r"
+                        use = {"type": "tool_use", "id": rid, "name": name, "input": recalled if recalled is not None else {}}
+                        log["input_recalled"] = recalled is not None
+                        res = {"type": "tool_result", "tool_use_id": rid, "content": [{"type": "text", "text": text}],
+                               "is_error": is_error}
+                        messages = [{"role": "assistant", "content": [use]}, {"role": "user", "content": [res]}]
+                    else:
+                        res = {"type": "tool_result", "tool_use_id": tid, "content": [{"type": "text", "text": text}],
+                               "is_error": is_error}
+                        messages = [{"role": "user", "content": [res]}]
+                    return {"messages": messages, "tools": tools, "session_id": session}
+
+                return None
+
+
+            def truncated(event: dict) -> bool:
+                ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+                return ctx.get("truncated") is True or any(_is_marker(v) for v in ctx.values())
+
+
+            def deny_truncated(kind) -> bool:
+                """Whether a truncated event of this kind is denied: TRUNCATED_PROMPT for beforeInvocation,
+                TRUNCATED for every other event that carries content."""
+                if kind == "after_invocation":
+                    return False
+                return (TRUNCATED_PROMPT if kind == "before_invocation" else TRUNCATED) == "deny"
+
+
+            def _decision(deny: bool, reason: str = "") -> dict:
+                if not deny:
+                    return {"decision": "allow"}
+                return {"decision": "deny", "reason": (reason or DEFAULT_BLOCK_TEXT)[:MAX_REASON]}
+
+
+            def _trace_root(event: dict):
+                headers = event.get("headers") if isinstance(event.get("headers"), dict) else {}
+                trace = str(headers.get("X-Amzn-Trace-Id") or headers.get("x-amzn-trace-id") or "")
+                m = re.search(r"Root=([0-9a-f-]+)", trace)
+                return m.group(1) if m else None
+
+
+            def trace_id(event: dict):
+                """The W3C trace ID AgentCore gives one prompt, or None. The prompt's tool calls, its calls through
+                an AgentCore gateway and its final answer carry the same one. It only says which records belong
+                together: a caller can set it, so nothing is decided on it."""
+                headers = event.get("headers") if isinstance(event.get("headers"), dict) else {}
+                value = next((v for k, v in headers.items() if str(k).lower() == "traceparent"), "")
+                m = re.match(r"[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-", str(value).strip().lower())
+                return m.group(1) if m and m.group(1).strip("0") else None
+
+
+            def ids(event: dict) -> dict:
+                """The headers that say which harness and which prompt an event belongs to."""
+                found = {"X-S6r-Agent-Id": harness_id(event.get("harnessArn")), "X-S6r-Trace-Id": trace_id(event)}
+                return {k: v for k, v in found.items() if v}
+
+
+            DEPRECATED_TOOL = "file_operations"
+
+
+            def deprecated_copy(event: dict) -> bool:
+                """The deprecated ``file_operations`` twin of a read, write or edit call (harnesses created
+                before 2026-11-12). AWS documents a ``deprecation`` object without saying where it sits, so
+                both the envelope and the context are read."""
+                ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+                marked = isinstance(event.get("deprecation"), dict) or isinstance(ctx.get("deprecation"), dict)
+                return marked and str(ctx.get("toolName") or "") == DEPRECATED_TOOL
+
+
+            def _result_of_denied_call(event: dict, log: dict) -> bool:
+                """The harness's own error result for a call this container denied on beforeToolCall: it
+                never ran, so it is let through unchecked (the Straiker backend handles it too)."""
+                if event.get("event") != "after_tool_call":
+                    return False
+                _, denied = _recall(call_key(event))
+                if denied:
+                    log.update(result_of_denied_call=True, decision="allow-result-of-denied-call")
+                return denied
+
+
+            def handle_raw(event: dict, log: dict) -> dict:
+                """Raw mode: the hook event goes to Straiker exactly as AgentCore sent it."""
+                kind = event.get("event")
+                ctx = event.get("context")
+                if not (isinstance(kind, str) and isinstance(event.get("harnessArn"), str) and isinstance(ctx, dict)):
+                    raise Unreadable("not a harness hook event (harnessArn, event and context)")
+                if ctx.get("toolName"):
+                    log.update(tool=ctx.get("toolName"), tool_type=ctx.get("toolType"))
+                if deprecated_copy(event):
+                    log["decision"] = "allow-deprecated-duplicate"
+                    return _decision(False)
+                if _result_of_denied_call(event, log):
+                    return _decision(False)
+                if truncated(event):
+                    log["truncated"] = True
+                    if deny_truncated(kind):
+                        log["decision"] = "deny-truncated"
+                        return _decision(True, TRUNCATED_TEXT)
+                    if kind == "before_invocation" and ctx.get("messages") == []:
+                        deny, reason = unreadable(log, "the newest message alone is over AgentCore's hook context limit")
+                        if deny:
+                            return _decision(True, reason)
+                # The ID and name converted mode sends. Without them, a key that covers many harnesses files this
+                # event and the final-answer monitor's as two agents.
+                app = (application_for if harness_id(event.get("harnessArn")) else explicit_application)(event.get("harnessArn"))
+                headers = {"X-S6r-Agent": app} if app else {}
+                headers.update(ids(event))
+                if app:
+                    log["application"] = app
+                deny, reason = check(event, headers, log)
+                if kind == "after_invocation":
+                    # Forwarded so Straiker closes the exchange; a deny here could not retract anything.
+                    log.update(straiker_decision=log.get("decision"), decision="allow-after-invocation",
+                               stop_reason=ctx.get("stopReason"))
+                    return _decision(False)
+                if deny and kind == "before_tool_call":
+                    _mark_denied(call_key(event))
+                return _decision(deny, reason)
+
+
+            def handle(event: dict, log: dict) -> dict:
+                log["payload_mode"] = PAYLOAD_MODE
+                if PAYLOAD_MODE == "raw":
+                    return handle_raw(event, log)
+                kind = event.get("event")
+                ctx = event.get("context") if isinstance(event.get("context"), dict) else {}
+                if kind == "after_invocation":
+                    log.update(decision="allow-nothing-to-check", stop_reason=ctx.get("stopReason"))
+                    return _decision(False)
+                if kind not in EVENTS:
+                    log["decision"] = "allow-unhandled-event"
+                    return _decision(False)
+                if deprecated_copy(event):
+                    # AgentCore sends each read, write or edit call twice to harnesses created before
+                    # 2026-11-12: under the tool's own name and as a deprecated file_operations event with the
+                    # same toolUseId. The tool's own event is checked; this copy is not, so nothing is checked
+                    # or denied twice.
+                    log.update(decision="allow-deprecated-duplicate", tool=ctx.get("toolName"))
+                    return _decision(False)
+                if truncated(event):
+                    log["truncated"] = True
+                    if deny_truncated(kind):
+                        log["decision"] = "deny-truncated"
+                        return _decision(True, TRUNCATED_TEXT)
+                turn = turn_for(event, log)
+                if turn is None:
+                    log["decision"] = "allow-result-of-denied-call" if log.get("result_of_denied_call") else "allow-nothing-to-check"
+                    return _decision(False)
+                app = application_for(event.get("harnessArn"))
+                headers = {"X-S6r-Agent": app, "X-S6r-Session": turn["session_id"], **ids(event)}
+                if kind == "after_tool_call":
+                    headers["X-Straiker-Phase"] = "response-sync"
+                log["application"] = app
+                deny, reason = check(turn, headers, log)
+                if deny and kind == "before_tool_call":
+                    _mark_denied(call_key(event))
+                return _decision(deny, reason)
+
+
+            # Decisions that mean Straiker could not check the step: they raise the StraikerErrors alarm.
+            STRAIKER_ERRORS = ("deny-unavailable", "allow-fail-open", "deny-refused", "deny-no-key", "deny-not-read")
+
+
+            def _metrics(log: dict) -> dict:
+                """CloudWatch Embedded Metric Format for the invocation's log line."""
+                d = str(log.get("decision", ""))
+                values = {
+                    "Checks": 1 if "straiker_ms" in log else 0,
+                    "Denies": 1 if d.startswith("deny") else 0,
+                    "PolicyDenies": 1 if d == "deny" else 0,
+                    "Detections": 1 if log.get("action") == "detect" else 0,
+                    "StraikerErrors": 1 if (d in STRAIKER_ERRORS or log.get("straiker_decision") in STRAIKER_ERRORS) else 0,
+                    "FailOpenAllows": 1 if d in ("allow-fail-open", "allow-unreadable", "allow-unscored") else 0,
+                    "Unreadable": 1 if d.endswith(("-unreadable", "-unscored")) else 0,
+                    "Truncated": 1 if log.get("truncated") else 0,
+                    "DuplicatesSkipped": 1 if d == "allow-deprecated-duplicate" else 0,
+                }
+                units = [{"Name": n, "Unit": "Count"} for n in values]
+                for k, name in (("straiker_ms", "StraikerLatency"), ("total_ms", "HookLatency")):
+                    if k in log:
+                        values[name] = log[k]
+                        units.append({"Name": name, "Unit": "Milliseconds"})
+                return {"_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+                    "Namespace": NAMESPACE, "Dimensions": [["FunctionName"], ["FunctionName", "Event"]], "Metrics": units}]},
+                    "FunctionName": FUNCTION_NAME, "Event": str(log.get("event") or "unknown"), **values}
+
+
+            def lambda_handler(event, context):
+                t0 = time.monotonic()
+                deadline = time.monotonic() + TIMEOUT_S
+                try:
+                    deadline = min(deadline, time.monotonic() + context.get_remaining_time_in_millis() / 1000.0 - DEADLINE_MARGIN_S)
+                except Exception:
+                    pass
+                _budget["deadline"] = deadline
+                log: dict = {"straiker": "agentcore-harness-hook", "version": VERSION}
+                try:
+                    if not isinstance(event, dict):
+                        raise Unreadable("the event is not an object")
+                    if DEBUG_EVENTS:
+                        print(json.dumps({"straiker_debug_event": event}, default=str))
+                    log.update(event=event.get("event"), hook=event.get("name"), hook_event_id=event.get("hookEventId"),
+                               harness=harness_name(event.get("harnessArn")), session=event.get("sessionId"),
+                               trace_root=_trace_root(event))
+                    out = handle(event, log)
+                except Exception as exc:
+                    # Reading the event failed (Straiker's own failures never reach here: check() settles them).
+                    why = str(exc) if isinstance(exc, Unreadable) else "hook %s: %s" % (type(exc).__name__, str(exc)[:200])
+                    for k in ("decision", "action"):
+                        log.pop(k, None)
+                    deny, reason = unreadable(log, why)
+                    out = _decision(deny, reason)
+                log["total_ms"] = round((time.monotonic() - t0) * 1000)
+                print(json.dumps({**log, **_metrics(log)}, default=str))
+                return out
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+        - Key: straiker:version
+          Value: "0.2.0"
+
+  StraikerAttachLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HasHarnesses
+    Properties:
+      LogGroupName: !Sub "/straiker/agentcore-harness/${AWS::StackName}/attach"
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerAttachRole:
+    Type: AWS::IAM::Role
+    Condition: HasHarnesses
+    Properties:
+      Description: Adds and removes the Straiker hooks on the named AgentCore harnesses.
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StraikerAttachHooks
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${StraikerAttachLogGroup.Arn}:*"
+              - Sid: ReadHarnesses
+                Effect: Allow
+                Action: bedrock-agentcore:GetHarness
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:harness/*"
+              # The hook function's resource policy: one statement per harness execution role.
+              - Sid: HookFunctionPolicy
+                Effect: Allow
+                Action:
+                  - lambda:AddPermission
+                  - lambda:RemovePermission
+                Resource: !GetAtt StraikerHookFunction.Arn
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerAttachFunction:
+    Type: AWS::Lambda::Function
+    Condition: HasHarnesses
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [W1030]  # empty values are ruled out by the template's Rules
+    Properties:
+      Description: CloudFormation custom resource that adds the Straiker hooks to AgentCore harnesses, version 0.2.0.
+      Runtime: python3.12
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 900
+      Role: !GetAtt StraikerAttachRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref StraikerAttachLogGroup
+        LogFormat: Text
+      CodeSigningConfigArn: !If [HasSigning, !Ref CodeSigningConfigArn, !Ref AWS::NoValue]
+      Handler: !If [UseS3Code, attach.lambda_handler, index.lambda_handler]
+      Code: !If
+        - UseS3Code
+        - S3Bucket: !Ref CodeS3Bucket
+          S3Key: !Ref CodeS3Key
+        - ZipFile: |
+            """Attach and detach the Straiker lifecycle hooks on AgentCore harnesses.
+
+            Used two ways: as the CloudFormation custom resource of the stack (lambda_handler), and as a
+            library by scripts/hooks.py (attach/detach from a terminal).
+
+            UpdateHarness REPLACES a harness's whole hook list, so every change reads the harness first and
+            writes back its list with only Straiker's hooks changed: hooks whose name starts with
+            "straiker_" are Straiker's; every other hook is kept as it was, in its place. A harness holds at
+            most 20 hooks; a change that would go over is refused before any harness is changed.
+
+            A harness invokes its Lambda hooks as its execution role. Instead of changing that role, the
+            hook function's own resource policy is given one statement per execution role
+            (lambda:InvokeFunction for that role, nothing else); a statement is removed once no attached
+            harness uses its role.
+
+            Calls to the AgentCore control plane are signed REST requests rather than SDK calls, so they work
+            with the AWS SDK that the Lambda runtime bundles, which can predate the harness operations.
+            Throttling, server and network errors are retried with backoff; an update that meets another
+            update in progress waits for the harness to be READY and tries again. Every retried write is built
+            again from a fresh GetHarness, so a hook someone else added in the meantime is kept.
+
+            Harnesses that are READY are changed first; one still updating is waited for after them, so it
+            cannot use up the others' time. On stack delete, a harness that cannot be detached in time (still
+            UPDATING) fails the delete and is named, after the others are detached and before any execution
+            role loses its invoke permission: the stack and its function stay, so that harness keeps a working
+            hook, and deleting the stack again finishes the job once it is READY. When a stack update takes a
+            harness off the list and it cannot be detached in time, its role keeps its permission and the
+            update names it in a warning.
+
+            With the optional final-answer monitor (MonitorFunctionArn set), attaching also puts a
+            CloudWatch Logs subscription filter named "straiker-final-answer-<harness ID>" on each harness's
+            runtime log group, feeding the monitor function; detaching, or an update without the monitor, deletes
+            it. The name is how the monitor learns the harness: a delivery names only its runtime.
+            The monitor is optional, so a filter that cannot be put (a log group that already holds its five
+            subscription filters, say) is a warning, not a failure, and the stack's UnmonitoredHarnessIds output
+            names the harness.
+
+            Custom resource properties:
+              Action: Lookup   HarnessIdentifiers, Returns, Region. Returns one list of the named harnesses'
+                               resources (Returns: HarnessArns, RuntimeArns, MemoryArns, RoleArns or
+                               RuntimeLogGroupArns), so the stack can allow changing exactly those; an update
+                               covers the previous list too, so harnesses taken off it can still be detached.
+                               One list per lookup, because CloudFormation caps a custom resource's response
+                               at 4,096 bytes. The lookup also measures the IAM policy the lists make (a role's
+                               inline policies hold at most 10,240 characters) and fails, naming the size and
+                               how many harnesses fit, when it would not fit.
+              (default)        HarnessIdentifiers, HookFunctionArn, Events, HookTimeoutSeconds, FailureMode,
+                               Region. Create attaches, Update attaches to the new list and detaches from
+                               harnesses taken off it, Delete detaches.
+
+            Every response is measured before it is sent: one over 4,096 bytes fails instead, naming its size
+            and how many harnesses would fit.
+            """
+            from __future__ import annotations
+
+            import hashlib
+            import json
+            import re
+            import time
+            import urllib.error
+            import urllib.parse
+            import urllib.request
+
+            PREFIX = "straiker_"
+            EVENTS = {  # harness hook configuration key -> Straiker hook name
+                "beforeInvocation": "straiker_before_invocation",
+                "beforeToolCall": "straiker_before_tool_call",
+                "afterToolCall": "straiker_after_tool_call",
+                "afterInvocation": "straiker_after_invocation",
+            }
+            DEFAULT_EVENTS = ("beforeInvocation", "beforeToolCall", "afterToolCall", "afterInvocation")
+            MONITOR_FILTER = "straiker-final-answer"
+            MONITOR_PATTERN = '{ $.scope.name = "strands.telemetry.tracer" }'
+            RUNTIME_LOG_GROUP = "/aws/bedrock-agentcore/runtimes/%s-DEFAULT"
+            MAX_HOOKS = 20
+            WAIT_S = 600
+            MAX_RESPONSE_BYTES = 4096  # CloudFormation's limit on a custom resource's whole response body
+            MAX_ROLE_POLICY_CHARS = 10240  # IAM: a role's inline policies together, whitespace not counted
+            # The attach role's other inline policy (its log group, GetHarness, the hook function's resource
+            # policy), measured from the template with a 128-character stack name, rounded up.
+            OTHER_POLICY_CHARS = 900
+            LOOKUP_RETURNS = ("HarnessArns", "RuntimeArns", "MemoryArns", "RoleArns", "RuntimeLogGroupArns")
+            # The stack creates the attach role's harness policy just before the attach runs, and IAM takes a
+            # while to apply it: access denials are retried for this long after the custom resource starts.
+            IAM_GRACE_S = 120
+            _started = {"at": None}  # set by lambda_handler; the CLI gets no grace
+            _ID = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,39}-[A-Za-z0-9]{10}$")
+
+
+            class ApiError(Exception):
+                def __init__(self, status, code, message):
+                    super().__init__("HTTP %s %s: %s" % (status, code, message))
+                    self.status, self.code, self.message = status, code, message
+
+
+            # ------------------------------------------------------------------ hook lists
+
+            def hook_name(entry) -> str:
+                if not isinstance(entry, dict) or len(entry) != 1:
+                    return ""
+                body = next(iter(entry.values()))
+                return str(body.get("name", "")) if isinstance(body, dict) else ""
+
+
+            def ours(entry, function_arn: str | None = None) -> bool:
+                """A Straiker hook (named straiker_*); with function_arn, only one that targets that function."""
+                if not hook_name(entry).startswith(PREFIX):
+                    return False
+                if function_arn is None:
+                    return True
+                target = (next(iter(entry.values())).get("target") or {}).get("lambda") or {}
+                return target.get("arn") == function_arn
+
+
+            def straiker_hooks(function_arn: str, events, timeout_s: int, failure_mode: str) -> list:
+                if not 1 <= int(timeout_s) <= 900:
+                    raise ValueError("HookTimeoutSeconds must be 1 to 900")
+                if failure_mode not in ("allow", "deny"):
+                    raise ValueError("FailureMode must be allow or deny")
+                unknown = [e for e in events if e not in EVENTS]
+                if unknown or not events:
+                    raise ValueError("Events must be one or more of %s; got %s" % (", ".join(EVENTS), ", ".join(events) or "none"))
+                return [{event: {"name": EVENTS[event], "target": {"lambda": {
+                    "arn": function_arn, "timeoutSeconds": int(timeout_s), "failureMode": failure_mode}}}}
+                    for event in EVENTS if event in events]
+
+
+            def merged_hooks(current, function_arn: str | None, events=DEFAULT_EVENTS, timeout_s: int = 35,
+                             failure_mode: str = "deny", detach_from: str | None = None) -> list:
+                """Attach (function_arn given): the harness's hooks with every Straiker hook replaced by this
+                function's, so a harness has one set. Detach (function_arn None): the hooks without the
+                Straiker hooks that target detach_from; Straiker hooks pointing at another function stay."""
+                if function_arn is None:
+                    if not detach_from:
+                        raise ValueError("detaching needs the function whose hooks to remove")
+                    return [h for h in (current or []) if not ours(h, detach_from)]
+                keep = [h for h in (current or []) if not ours(h)]
+                return keep + straiker_hooks(function_arn, list(events), timeout_s, failure_mode)
+
+
+            def role_statement(function_arn: str) -> dict:
+                return {"Sid": "InvokeStraikerHarnessHook", "Effect": "Allow", "Action": "lambda:InvokeFunction",
+                        "Resource": function_arn}
+
+
+            def statement_id(role_arn: str) -> str:
+                return "straiker-harness-role-" + hashlib.sha256(role_arn.encode()).hexdigest()[:20]
+
+
+            def harness_id(identifier: str) -> str:
+                ident = str(identifier or "").strip()
+                if ident.startswith("arn:"):
+                    ident = ident.rsplit("/", 1)[-1]
+                if not _ID.match(ident):
+                    raise ValueError("%r is not a harness ID (name-XXXXXXXXXX, the last part of the harness ARN)" % identifier)
+                return ident
+
+
+            # ------------------------------------------------------------------ AWS
+
+            class Api:
+                """GetHarness and UpdateHarness as signed REST calls; resource-policy statements on the hook
+                function through the Lambda API."""
+
+                def __init__(self, region: str, session=None):
+                    import boto3
+
+                    self.region = region
+                    self.session = session or boto3.session.Session(region_name=region)
+                    self.host = "bedrock-agentcore-control.%s.amazonaws.com" % region
+                    self._lambda = None
+                    self._logs = None
+
+                @property
+                def logs(self):
+                    if self._logs is None:
+                        self._logs = self.session.client("logs", region_name=self.region)
+                    return self._logs
+
+                def put_filter(self, group: str, destination_arn: str, hid: str) -> None:
+                    def put():
+                        self.logs.put_subscription_filter(logGroupName=group, filterName="%s-%s" % (MONITOR_FILTER, hid),
+                                                          filterPattern=MONITOR_PATTERN, destinationArn=destination_arn)
+                    # The one an earlier version put goes after the new one is in, so no answer is missed. Only a
+                    # full log group has to give it up first.
+                    try:
+                        put()
+                    except self.logs.exceptions.LimitExceededException:
+                        if not self._delete_filter(group, MONITOR_FILTER):
+                            raise
+                        put()
+                    else:
+                        self._delete_filter(group, MONITOR_FILTER)
+
+                def delete_filter(self, group: str, hid: str) -> None:
+                    for name in ("%s-%s" % (MONITOR_FILTER, hid), MONITOR_FILTER):
+                        self._delete_filter(group, name)
+
+                def _delete_filter(self, group: str, name: str) -> bool:
+                    try:
+                        self.logs.delete_subscription_filter(logGroupName=group, filterName=name)
+                    except self.logs.exceptions.ResourceNotFoundException:
+                        return False
+                    return True
+
+                @property
+                def lam(self):
+                    if self._lambda is None:
+                        self._lambda = self.session.client("lambda", region_name=self.region)
+                    return self._lambda
+
+                def _call(self, method: str, path: str, body=None) -> dict:
+                    from botocore.auth import SigV4Auth
+                    from botocore.awsrequest import AWSRequest
+
+                    url = "https://%s%s" % (self.host, path)
+                    data = json.dumps(body).encode() if body is not None else None
+                    req = AWSRequest(method=method, url=url, data=data,
+                                     headers={"Content-Type": "application/json"} if data else {})
+                    SigV4Auth(self.session.get_credentials().get_frozen_credentials(), "bedrock-agentcore",
+                              self.region).add_auth(req)
+                    http_req = urllib.request.Request(url, data=data, method=method, headers=dict(req.headers.items()))
+                    try:
+                        with urllib.request.urlopen(http_req, timeout=60) as r:
+                            raw = r.read()
+                            return json.loads(raw) if raw else {}
+                    except urllib.error.HTTPError as e:
+                        raw = e.read().decode("utf-8", "replace")
+                        try:
+                            doc = json.loads(raw)
+                        except ValueError:
+                            doc = {}
+                        code = e.headers.get("x-amzn-ErrorType", "") or doc.get("__type", "")
+                        raise ApiError(e.code, code.split(":")[0], doc.get("message") or doc.get("Message") or raw[:300])
+
+                def get_harness(self, hid: str) -> dict:
+                    return self._call("GET", "/harnesses/%s" % urllib.parse.quote(hid, safe=""))["harness"]
+
+                def update_hooks(self, hid: str, hooks: list) -> dict:
+                    return self._call("PATCH", "/harnesses/%s" % urllib.parse.quote(hid, safe=""), {"hooks": hooks}).get("harness", {})
+
+                def allow_role(self, function_arn: str, role_arn: str) -> None:
+                    try:
+                        self.lam.add_permission(FunctionName=function_arn, StatementId=statement_id(role_arn),
+                                                Action="lambda:InvokeFunction", Principal=role_arn)
+                    except self.lam.exceptions.ResourceConflictException:
+                        pass  # already there
+
+                def disallow_role(self, function_arn: str, role_arn: str) -> None:
+                    try:
+                        self.lam.remove_permission(FunctionName=function_arn, StatementId=statement_id(role_arn))
+                    except self.lam.exceptions.ResourceNotFoundException:
+                        pass
+
+
+            def retryable(err) -> bool:
+                # A new permission can take a while to apply.
+                new = _started["at"] is not None and time.time() - _started["at"] < IAM_GRACE_S
+                if isinstance(err, ApiError):
+                    if err.status == 403 and new:
+                        return True
+                    return err.status == 429 or err.status >= 500 or err.code in ("ThrottlingException", "ServiceUnavailableException")
+                # Lambda (resource policy) and CloudWatch Logs (filters) calls. botocore raises most errors as a
+                # class named after the code, so the code is read from the response, not from the class.
+                if isinstance(getattr(err, "response", None), dict):
+                    code = (err.response.get("Error") or {}).get("Code", "")
+                    if new and (code == "AccessDeniedException" or (
+                            code == "InvalidParameterException" and "could not execute the lambda function" in str(err).lower())):
+                        return True
+                    return code in ("TooManyRequestsException", "ServiceException", "ThrottlingException",
+                                    "ServiceUnavailableException", "OperationAbortedException")
+                return isinstance(err, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+            def with_retries(fn, deadline: float, *args):
+                attempt = 0
+                while True:
+                    try:
+                        return fn(*args)
+                    except Exception as err:
+                        attempt += 1
+                        if not retryable(err) or time.time() + min(2 ** attempt, 20) > deadline:
+                            raise
+                        time.sleep(min(2 ** attempt, 20))
+
+
+            def gone(err) -> bool:
+                return isinstance(err, ApiError) and (err.status == 404 or err.code == "ResourceNotFoundException")
+
+
+            FAILED_STATES = ("FAILED", "UPDATE_FAILED")
+
+
+            def wait_ready(api: Api, hid: str, deadline: float, accept=("READY",)) -> dict:
+                """The harness once its status is in accept. A failed or deleting harness that is not
+                accepted raises RuntimeError; one still changing when the time runs out, TimeoutError."""
+                while True:
+                    h = with_retries(api.get_harness, deadline, hid)
+                    status = h.get("status")
+                    if status in accept:
+                        return h
+                    if status in FAILED_STATES + ("DELETING",):
+                        raise RuntimeError("harness %s is %s" % (hid, status))
+                    if time.time() + 5 > deadline:
+                        raise TimeoutError("harness %s still %s" % (hid, status))
+                    time.sleep(5)
+
+
+            def conflict(err) -> bool:
+                return isinstance(err, ApiError) and (err.status == 409 or err.code == "ConflictException")
+
+
+            def put_hooks(api: Api, hid: str, harness: dict, plan, deadline: float, accept=("READY",)) -> bool:
+                """Write plan(current hooks) to the harness. UpdateHarness replaces the whole list, so every
+                retry (after a conflicting update, throttling, a server or network error) is built again from
+                a fresh GetHarness: a hook someone else added in the meantime is kept. Returns False, writing
+                nothing, when the harness already holds the wanted list."""
+                attempt = 0
+                while True:
+                    current = harness.get("hooks") or []
+                    target = plan(current)
+                    if target == current:
+                        return False
+                    if len(target) > MAX_HOOKS:
+                        raise RuntimeError("harness %s would have %d hooks; a harness holds at most %d"
+                                           % (hid, len(target), MAX_HOOKS))
+                    try:
+                        api.update_hooks(hid, target)
+                        return True
+                    except Exception as err:
+                        if conflict(err):  # another update in progress
+                            harness = wait_ready(api, hid, deadline, accept)
+                            continue
+                        attempt += 1
+                        if not retryable(err) or time.time() + min(2 ** attempt, 20) > deadline:
+                            raise
+                        time.sleep(min(2 ** attempt, 20))
+                        harness = with_retries(api.get_harness, deadline, hid)
+
+
+            def runtime_log_group(harness: dict):
+                rid = ((harness.get("environment") or {}).get("agentCoreRuntimeEnvironment") or {}).get("agentRuntimeId")
+                return RUNTIME_LOG_GROUP % rid if rid else None
+
+
+            class Stuck(RuntimeError):
+                """Harnesses that could not be detached in time: the delete fails and keeps the function."""
+
+
+            def apply(api: Api, hids, function_arn, events, timeout_s, failure_mode, deadline, attach: bool, log=print,
+                      keep_roles=(), monitor_arn: str | None = None, fail_if_stuck: bool = False) -> dict:
+                """Attach (or detach) on every harness in hids. Validates them all before changing any.
+                Returns {"changed": [...], "skipped": {...}, "roles": {hid: role}, "stuck": [...], ...}.
+
+                Detaching, a harness still UPDATING when the time runs out is stuck: it keeps the Straiker
+                hooks, so its role keeps its invoke permission. With fail_if_stuck (a stack delete), Stuck is
+                raised after the other harnesses are detached and before any permission or filter is removed,
+                so the stack and its function stay and the stuck harness keeps a working hook."""
+                plans, skipped, roles, groups = {}, {}, {}, {}
+                for hid in hids:
+                    try:
+                        h = with_retries(api.get_harness, deadline, hid)
+                    except Exception as err:
+                        if not attach and gone(err):
+                            skipped[hid] = "harness not found"
+                            continue
+                        raise
+                    groups[hid] = runtime_log_group(h)
+                    if attach and h.get("status") not in ("READY", "UPDATING", "CREATING"):
+                        raise RuntimeError("harness %s is %s" % (hid, h.get("status")))
+                    current = h.get("hooks") or []
+                    target = merged_hooks(current, function_arn if attach else None, events, timeout_s, failure_mode,
+                                          detach_from=None if attach else function_arn)
+                    if len(target) > MAX_HOOKS:
+                        raise RuntimeError("harness %s would have %d hooks; a harness holds at most %d" % (hid, len(target), MAX_HOOKS))
+                    if attach or target != current:
+                        roles[hid] = h.get("executionRoleArn")
+                    if target == current:
+                        skipped[hid] = "already %s" % ("attached" if attach else "detached")
+                        continue
+                    plans[hid] = target
+                if attach:
+                    for role in sorted({r for r in roles.values() if r}):
+                        with_retries(api.allow_role, deadline, function_arn, role)
+                changed, warnings, stuck = [], [], {}
+                # A FAILED harness is detached too: it must stop calling a function about to be deleted.
+                accept = ("READY",) if attach else ("READY",) + FAILED_STATES
+
+                def plan(current):
+                    return merged_hooks(current, function_arn if attach else None, events, timeout_s, failure_mode,
+                                        detach_from=None if attach else function_arn)
+
+                def write(hid, harness):
+                    if put_hooks(api, hid, harness, plan, deadline, accept):
+                        changed.append(hid)
+                        log(json.dumps({"harness": hid, "action": "attach" if attach else "detach"}))
+
+                # The harnesses that can be changed now first; then those still updating, so one slow harness
+                # cannot use up the time the others need.
+                pending = []
+                for hid in plans:
+                    h = with_retries(api.get_harness, deadline, hid)
+                    if h.get("status") in accept:
+                        write(hid, h)
+                    else:
+                        pending.append(hid)
+                for hid in pending:
+                    try:
+                        h = wait_ready(api, hid, deadline, accept)
+                    except TimeoutError as err:
+                        if attach:
+                            raise
+                        stuck[hid] = str(err)
+                        log(json.dumps({"harness": hid, "action": "detach", "not_detached": str(err)}))
+                        continue
+                    write(hid, h)
+                for hid in changed:
+                    try:
+                        h = wait_ready(api, hid, deadline, accept)
+                        if h.get("status") != "READY":
+                            warnings.append("harness %s is %s after the update" % (hid, h.get("status")))
+                    except TimeoutError as err:
+                        if attach:
+                            warnings.append(str(err))  # accepted: the hooks apply when the update ends
+                        else:
+                            stuck[hid] = str(err)  # its current version, with the Straiker hooks, still serves
+                    except RuntimeError as err:  # FAILED after the update
+                        if attach:
+                            raise
+                        warnings.append(str(err))
+                if not attach:
+                    # A stuck harness still calls the function: its role keeps the permission.
+                    keep = set(keep_roles) | {roles.get(hid) for hid in stuck}
+                    for role in sorted({r for r in roles.values() if r} - keep):
+                        with_retries(api.disallow_role, deadline, function_arn, role)
+                filters = {}
+                for hid, group in groups.items():
+                    if hid in stuck:
+                        continue
+                    if not group:
+                        if attach and monitor_arn:
+                            warnings.append("final-answer filter on %s: AgentCore names no runtime for it" % hid)
+                        continue
+                    try:
+                        if attach and monitor_arn:
+                            with_retries(api.put_filter, deadline, group, monitor_arn, hid)
+                            filters[hid] = "put"
+                        else:
+                            with_retries(api.delete_filter, deadline, group, hid)
+                            filters[hid] = "deleted"
+                    except Exception as err:  # the monitor is optional: name it and go on
+                        warnings.append("final-answer filter on %s: %s: %s" % (group, type(err).__name__, str(err)[:200]))
+                if stuck:
+                    names = "; ".join("%s (%s)" % (hid, why) for hid, why in stuck.items())
+                    if fail_if_stuck:
+                        raise Stuck("Not detached in time, so the stack and its hook function are kept, and these harnesses "
+                                    "keep a working hook and their invoke permission: %s. Delete the stack again once each "
+                                    "harness is READY." % names)
+                    warnings.append("not detached in time, so its role keeps its invoke permission: %s; detach it once "
+                                    "it is READY (scripts/hooks.py detach)" % names)
+                return {"changed": changed, "skipped": skipped, "roles": roles, "warnings": warnings, "filters": filters,
+                        "stuck": sorted(stuck)}
+
+
+            # ------------------------------------------------------------------ custom resource
+
+            def response_body(event, status, data=None, reason=None) -> bytes:
+                def body(why):
+                    return json.dumps({
+                        "Status": status, "Reason": why,
+                        "PhysicalResourceId": event.get("PhysicalResourceId") or "straiker-harness-%s" % event["LogicalResourceId"],
+                        "StackId": event["StackId"], "RequestId": event["RequestId"],
+                        "LogicalResourceId": event["LogicalResourceId"], "Data": data or {}}).encode()
+                why = reason or "See the attach function's log"
+                raw = body(why)
+                if len(raw) > MAX_RESPONSE_BYTES:  # a long reason is cut to fit; the log has it whole
+                    raw = body(why[:max(0, len(why) - (len(raw) - MAX_RESPONSE_BYTES) - 40)] + " ... (see the attach function's log)")
+                return raw
+
+
+            def harness_count(event) -> int:
+                """The harnesses a response lists: the named ones, and for a lookup's update the previous ones."""
+                props = event.get("ResourceProperties") or {}
+                ids = _ids(props)
+                if props.get("Action") == "Lookup" and event.get("RequestType") == "Update":
+                    ids += [h for h in _ids(event.get("OldResourceProperties") or {}) if h not in ids]
+                return len(ids)
+
+
+            def oversized(event, data) -> str | None:
+                """Why a SUCCESS response would not fit CloudFormation's 4,096-byte limit, with the number of
+                harnesses that would; None when it fits."""
+                size = len(response_body(event, "SUCCESS", data))
+                if size <= MAX_RESPONSE_BYTES:
+                    return None
+                named = max(1, harness_count(event))
+                per = (size - len(response_body(event, "SUCCESS", {k: "" for k in data}))) / float(named)
+                room = MAX_RESPONSE_BYTES - (size - per * named)
+                fit = int(room // per) if per else 0
+                return ("The %s answer for %d harnesses is %d bytes, over CloudFormation's limit of %d bytes for a custom "
+                        "resource response; about %d harnesses like these fit. Name fewer harnesses in this stack and put the "
+                        "rest in another stack." % (event.get("LogicalResourceId", "lookup"), harness_count(event), size,
+                                                    MAX_RESPONSE_BYTES, fit))
+
+
+            def fitted(event, data) -> dict:
+                """data with its Warnings shortened, if needed, so the response fits (the log has them whole)."""
+                warnings = str(data.get("Warnings") or "")
+                while warnings and oversized(event, dict(data, Warnings=warnings)):
+                    warnings = warnings[:len(warnings) * 3 // 4].rstrip() + " ... (see the attach function's log)"
+                    if len(warnings) < 60:
+                        warnings = ""
+                return dict(data, Warnings=warnings) if "Warnings" in data else data
+
+
+            def respond(event, status, data=None, reason=None):
+                body = response_body(event, status, data, reason)
+                req = urllib.request.Request(event["ResponseURL"], data=body, method="PUT",
+                                             headers={"Content-Type": "", "Content-Length": str(len(body))})
+                urllib.request.urlopen(req, timeout=30).read()
+
+
+            def _ids(props) -> list:
+                raw = props.get("HarnessIdentifiers") or []
+                raw = raw.split(",") if isinstance(raw, str) else raw
+                out = []
+                for r in raw:
+                    if str(r).strip():
+                        hid = harness_id(r)
+                        if hid not in out:
+                            out.append(hid)
+                return out
+
+
+            def _settings(props):
+                events = props.get("Events") or list(DEFAULT_EVENTS)
+                events = [e.strip() for e in (events.split(",") if isinstance(events, str) else events) if e.strip()]
+                return events, int(props.get("HookTimeoutSeconds") or 35), str(props.get("FailureMode") or "deny")
+
+
+            def policy_chars(lists: dict) -> int:
+                """The size IAM counts for the policy the template builds from the lookups' lists (the
+                StraikerChangeHarnessesPolicy statements, whitespace not counted)."""
+                def arns(k):
+                    return lists[k].split(",")
+                doc = {"Version": "2012-10-17", "Statement": [
+                    {"Sid": "UpdateNamedHarnesses", "Effect": "Allow", "Action": "bedrock-agentcore:UpdateHarness",
+                     "Resource": arns("HarnessArns")},
+                    {"Sid": "UpdateTheirRuntimes", "Effect": "Allow",
+                     "Action": ["bedrock-agentcore:GetAgentRuntime", "bedrock-agentcore:UpdateAgentRuntime"],
+                     "Resource": arns("RuntimeArns")},
+                    {"Sid": "UpdateTheirMemories", "Effect": "Allow",
+                     "Action": ["bedrock-agentcore:GetMemory", "bedrock-agentcore:UpdateMemory"], "Resource": arns("MemoryArns")},
+                    {"Sid": "PassTheirExecutionRoles", "Effect": "Allow", "Action": "iam:PassRole", "Resource": arns("RoleArns"),
+                     "Condition": {"StringEquals": {"iam:PassedToService": "bedrock-agentcore.amazonaws.com"}}},
+                    {"Sid": "TheirRuntimeLogSubscriptions", "Effect": "Allow",
+                     "Action": ["logs:PutSubscriptionFilter", "logs:DeleteSubscriptionFilter"],
+                     "Resource": arns("RuntimeLogGroupArns")}]}
+                return len(json.dumps(doc, separators=(",", ":")))
+
+
+            def too_much_policy(lists: dict, named: int, before: int = 0) -> str | None:
+                """Why the attach role's policy for these harnesses would not fit IAM's 10,240 characters,
+                with how many harnesses would; None when it fits. before: harnesses only the previous list
+                named (an update covers them too)."""
+                size = policy_chars(lists) + OTHER_POLICY_CHARS
+                if size <= MAX_ROLE_POLICY_CHARS:
+                    return None
+                base = policy_chars({k: "" for k in lists}) + OTHER_POLICY_CHARS
+                total = named + before
+                per = (size - base) / float(max(1, total))
+                fit = int((MAX_ROLE_POLICY_CHARS - base) // per) if per else 0
+                which = ("The %d harnesses named" % named if not before else
+                         "The %d harnesses named now and the %d named before this update" % (named, before))
+                return ("%s need an IAM policy of about %d characters for their ARNs, runtimes, memories, execution roles and "
+                        "runtime log groups; an IAM role's policies hold at most %d, and about %d harnesses like these fit. Name "
+                        "fewer harnesses in this stack and put the rest in another stack." % (which, size, MAX_ROLE_POLICY_CHARS, fit))
+
+
+            def lookup(api: Api, props, deadline, old_props=None) -> dict:
+                """The named harnesses' resources as comma-separated lists (all five, or the one Returns names).
+                An update (old_props) covers the previous list too, so harnesses taken off it can still be
+                detached; one of those deleted since is passed over."""
+                returns = props.get("Returns")
+                if returns and returns not in LOOKUP_RETURNS:
+                    raise ValueError("Returns must be one of %s" % ", ".join(LOOKUP_RETURNS))
+                region, out = api.region, {k: [] for k in LOOKUP_RETURNS}
+                new = _ids(props)
+                old = [h for h in _ids(old_props or {}) if h not in new]
+                for hid in new + old:
+                    try:
+                        h = with_retries(api.get_harness, deadline, hid)
+                    except Exception as err:
+                        if hid in old and gone(err):
+                            continue  # deleted since the last update: nothing to detach
+                        raise
+                    out["HarnessArns"].append(h["arn"])
+                    env = ((h.get("environment") or {}).get("agentCoreRuntimeEnvironment") or {})
+                    if env.get("agentRuntimeArn"):
+                        out["RuntimeArns"].append(env["agentRuntimeArn"])
+                    group = runtime_log_group(h)
+                    if group:
+                        account_id = h["arn"].split(":")[4]
+                        base = "arn:aws:logs:%s:%s:log-group:%s" % (region, account_id, group)
+                        out["RuntimeLogGroupArns"] += [base, base + ":*"]
+                    mem = h.get("memory") or {}
+                    for kind in ("managedMemoryConfiguration", "agentCoreMemoryConfiguration"):
+                        if isinstance(mem.get(kind), dict) and mem[kind].get("arn"):
+                            out["MemoryArns"].append(mem[kind]["arn"])
+                    if h.get("executionRoleArn"):
+                        out["RoleArns"].append(h["executionRoleArn"])
+                account = (out["HarnessArns"][0].split(":")[4] if out["HarnessArns"] else "000000000000")
+                for k, kind in (("HarnessArns", "harness"), ("RuntimeArns", "runtime"), ("MemoryArns", "memory"), ("RoleArns", None),
+                                ("RuntimeLogGroupArns", "logs")):
+                    if not out[k]:  # an IAM statement needs a resource: one that matches nothing
+                        out[k] = (["arn:aws:iam::%s:role/straiker-no-such-role" % account] if kind is None else
+                                  ["arn:aws:logs:%s:%s:log-group:/straiker/none" % (region, account)] if kind == "logs" else
+                                  ["arn:aws:bedrock-agentcore:%s:%s:%s/straiker-none" % (region, account, kind)])
+                lists = {k: ",".join(sorted(set(v))) for k, v in out.items()}
+                too_big = too_much_policy(lists, len(new), len(old))
+                if too_big:
+                    raise RuntimeError(too_big)
+                return {returns: lists[returns]} if returns else lists
+
+
+            def handle(event, api: Api, deadline: float, log=print) -> dict:
+                props = event.get("ResourceProperties") or {}
+                kind = event["RequestType"]
+                if props.get("Action") == "Lookup":
+                    if kind == "Delete":
+                        return {}
+                    return lookup(api, props, deadline, event.get("OldResourceProperties") if kind == "Update" else None)
+                fn = props["HookFunctionArn"]
+                monitor = str(props.get("MonitorFunctionArn") or "") or None
+                events, timeout_s, failure_mode = _settings(props)
+                new_ids = _ids(props)
+                if kind == "Delete":
+                    res = apply(api, new_ids, fn, events, timeout_s, failure_mode, deadline, attach=False, log=log,
+                                fail_if_stuck=True)
+                    return {"DetachedHarnessIds": ",".join(res["changed"]), "Warnings": "; ".join(res["warnings"])}
+                old_ids = _ids(event.get("OldResourceProperties") or {}) if kind == "Update" else []
+                res = apply(api, new_ids, fn, events, timeout_s, failure_mode, deadline, attach=True, log=log,
+                            monitor_arn=monitor)
+                removed = [h for h in old_ids if h not in new_ids]
+                warnings = list(res["warnings"])
+                if removed:
+                    det = apply(api, removed, fn, events, timeout_s, failure_mode, deadline, attach=False, log=log,
+                                keep_roles=[r for r in res["roles"].values() if r])
+                    warnings += det["warnings"]
+                monitored = [h for h in new_ids if res["filters"].get(h) == "put"]
+                return {"AttachedHarnessIds": ",".join(new_ids), "Warnings": "; ".join(warnings),
+                        "MonitoredHarnessIds": ",".join(monitored),
+                        "UnmonitoredHarnessIds": ",".join(h for h in new_ids if h not in monitored) if monitor else ""}
+
+
+            def lambda_handler(event, context):
+                _started["at"] = time.time()
+                deadline = time.time() + min(WAIT_S, context.get_remaining_time_in_millis() / 1000.0 - 60)
+                log = print
+                safe = {k: v for k, v in event.items() if k not in ("ResponseURL",)}
+                log(json.dumps({"request": safe.get("RequestType"), "resource": safe.get("LogicalResourceId"),
+                                "properties": safe.get("ResourceProperties")}, default=str))
+                try:
+                    api = Api(event["ResourceProperties"].get("Region") or context.invoked_function_arn.split(":")[3])
+                    data = handle(event, api, deadline, log)
+                    log(json.dumps({"result": "SUCCESS", "data": data}))
+                    data = fitted(event, data)
+                    too_big = oversized(event, data)
+                    if too_big:
+                        raise RuntimeError(too_big)
+                    respond(event, "SUCCESS", data)
+                except Exception as err:
+                    reason = "%s: %s" % (type(err).__name__, str(err)[:3000])  # cut again to fit the response
+                    log(json.dumps({"result": "FAILED", "reason": reason}))
+                    if event["RequestType"] == "Delete" and isinstance(err, ValueError):
+                        respond(event, "SUCCESS", {"Warnings": reason})  # nothing valid to detach
+                    else:
+                        respond(event, "FAILED", reason=reason)
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  # The named harnesses' ARNs, runtimes, memories, execution roles and runtime log groups, so the
+  # next policy allows changing exactly those. One list per lookup: CloudFormation caps a custom
+  # resource's response at 4,096 bytes.
+  StraikerHarnessLookup:
+    Type: Custom::StraikerAgentCoreHarnesses
+    Condition: HasHarnesses
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      Action: Lookup
+      Returns: HarnessArns
+      HarnessIdentifiers: !Ref HarnessIdentifiers
+      Region: !Ref AWS::Region
+
+  StraikerRuntimeLookup:
+    Type: Custom::StraikerAgentCoreHarnesses
+    Condition: HasHarnesses
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      Action: Lookup
+      Returns: RuntimeArns
+      HarnessIdentifiers: !Ref HarnessIdentifiers
+      Region: !Ref AWS::Region
+
+  StraikerMemoryLookup:
+    Type: Custom::StraikerAgentCoreHarnesses
+    Condition: HasHarnesses
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      Action: Lookup
+      Returns: MemoryArns
+      HarnessIdentifiers: !Ref HarnessIdentifiers
+      Region: !Ref AWS::Region
+
+  StraikerRoleLookup:
+    Type: Custom::StraikerAgentCoreHarnesses
+    Condition: HasHarnesses
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      Action: Lookup
+      Returns: RoleArns
+      HarnessIdentifiers: !Ref HarnessIdentifiers
+      Region: !Ref AWS::Region
+
+  StraikerLogGroupLookup:
+    Type: Custom::StraikerAgentCoreHarnesses
+    Condition: HasHarnesses
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      Action: Lookup
+      Returns: RuntimeLogGroupArns
+      HarnessIdentifiers: !Ref HarnessIdentifiers
+      Region: !Ref AWS::Region
+
+  StraikerChangeHarnessesPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasHarnesses
+    Properties:
+      PolicyName: StraikerChangeNamedHarnesses
+      Roles:
+        - !Ref StraikerAttachRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # UpdateHarness also authorizes against the harness's runtime and memory.
+          - Sid: UpdateNamedHarnesses
+            Effect: Allow
+            Action: bedrock-agentcore:UpdateHarness
+            Resource: !Split [",", !GetAtt StraikerHarnessLookup.HarnessArns]
+          - Sid: UpdateTheirRuntimes
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:GetAgentRuntime
+              - bedrock-agentcore:UpdateAgentRuntime
+            Resource: !Split [",", !GetAtt StraikerRuntimeLookup.RuntimeArns]
+          - Sid: UpdateTheirMemories
+            Effect: Allow
+            Action:
+              - bedrock-agentcore:GetMemory
+              - bedrock-agentcore:UpdateMemory
+            Resource: !Split [",", !GetAtt StraikerMemoryLookup.MemoryArns]
+          - Sid: PassTheirExecutionRoles
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Split [",", !GetAtt StraikerRoleLookup.RoleArns]
+            Condition:
+              StringEquals:
+                iam:PassedToService: bedrock-agentcore.amazonaws.com
+          # The final-answer monitor's filter on their runtime log groups (put, or removed).
+          - Sid: TheirRuntimeLogSubscriptions
+            Effect: Allow
+            Action:
+              - logs:PutSubscriptionFilter
+              - logs:DeleteSubscriptionFilter
+            Resource: !Split [",", !GetAtt StraikerLogGroupLookup.RuntimeLogGroupArns]
+
+  StraikerHarnessHooks:
+    Type: Custom::StraikerAgentCoreHarnessHooks
+    Condition: HasHarnesses
+    DependsOn: StraikerChangeHarnessesPolicy
+    Properties:
+      ServiceToken: !GetAtt StraikerAttachFunction.Arn
+      HookFunctionArn: !GetAtt StraikerHookFunction.Arn
+      HarnessIdentifiers: !Ref HarnessIdentifiers
+      Events: !Ref Events
+      HookTimeoutSeconds: 35
+      FailureMode: !If [FailOpenOn, allow, deny]
+      MonitorFunctionArn: !If [MonitorOn, !GetAtt StraikerMonitorFunction.Arn, ""]
+      # Not read: it makes the hooks wait until CloudWatch Logs may call the monitor.
+      MonitorPermission: !If [MonitorOn, !Ref StraikerMonitorInvokePermission, ""]
+      Region: !Ref AWS::Region
+      Version: "0.2.0"
+
+  StraikerMonitorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: MonitorOn
+    Properties:
+      LogGroupName: !Sub "/straiker/agentcore-harness/${AWS::StackName}/final-answer"
+      RetentionInDays: !Ref LogRetentionInDays
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerMonitorRole:
+    Type: AWS::IAM::Role
+    Condition: MonitorOn
+    Properties:
+      Description: Runs the Straiker final-answer monitor. Writes its logs and reads the Straiker key.
+      PermissionsBoundary: !If [HasBoundary, !Ref PermissionsBoundaryArn, !Ref AWS::NoValue]
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns: !If
+        - InVpc
+        - [!Sub "arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"]
+        - !Ref AWS::NoValue
+      Policies:
+        - PolicyName: StraikerFinalAnswerMonitor
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "${StraikerMonitorLogGroup.Arn}:*"
+              - Sid: StraikerKey
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+              - !If
+                - UseExistingSecret
+                - Sid: StraikerKeyDecrypt
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: "*"
+                  Condition:
+                    StringEquals:
+                      kms:ViaService: !Sub "secretsmanager.${AWS::Region}.amazonaws.com"
+                - !Ref AWS::NoValue
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerMonitorFunction:
+    Type: AWS::Lambda::Function
+    Condition: MonitorOn
+    Metadata:
+      cfn-lint:
+        config:
+          ignore_checks: [W1030]  # empty values are ruled out by the template's Rules
+    Properties:
+      Description: Straiker final-answer monitor for AgentCore harness agents (detect only), version 0.2.0.
+      Runtime: python3.12
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 60
+      Role: !GetAtt StraikerMonitorRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref StraikerMonitorLogGroup
+        LogFormat: Text
+      VpcConfig: !If
+        - InVpc
+        - SubnetIds: !Ref SubnetIds
+          SecurityGroupIds: !Ref SecurityGroupIds
+        - !Ref AWS::NoValue
+      Environment:
+        Variables:
+          STRAIKER_API_KEY_SECRET_ARN: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+          STRAIKER_DETECT_URL: !Ref StraikerDetectUrl
+          STRAIKER_TIMEOUT_MS: !Ref TimeoutMs
+          APPLICATION_NAME: !Ref ApplicationName
+          METRIC_NAMESPACE: Straiker/AgentCoreHarness
+      CodeSigningConfigArn: !If [HasSigning, !Ref CodeSigningConfigArn, !Ref AWS::NoValue]
+      Handler: !If [UseS3Code, monitor.lambda_handler, index.lambda_handler]
+      Code: !If
+        - UseS3Code
+        - S3Bucket: !Ref CodeS3Bucket
+          S3Key: !Ref CodeS3Key
+        - ZipFile: |
+            """Straiker final-answer monitor for Amazon Bedrock AgentCore harness agents (optional).
+
+            AWS does not expose an agent's final answer to lifecycle hooks, so the hooks cannot check or
+            block it. AgentCore does write the agent loop's telemetry to each harness's runtime log group
+            (``/aws/bedrock-agentcore/runtimes/<runtime id>-DEFAULT``, stream ``otel-rt-logs``): OpenTelemetry
+            log records whose body holds the messages going into and coming out of the agent, keyed by a
+            ``session.id`` attribute. A CloudWatch Logs subscription filter on that log group feeds this
+            function, which sends each final answer to Straiker under the harness's AWS ID, session id and trace
+            ID, so it lands on the same agent, in the same Straiker session and beside the same prompt as the
+            hooks' checks. The prompt is not sent again: the hooks have sent it, and Straiker takes a copy that
+            differs in any way for a second prompt. A delivery names the harness's runtime, not the harness, so
+            the stack puts the harness's ID in the filter's name.
+
+            **Detect and alert only.** The user already has the answer when this runs (measured: records
+            are readable 3 to 5 seconds after the response stream closes). A blocked verdict is counted in
+            the ``FinalAnswerBlocks`` metric and logged, and the stack's alarm can notify; nothing is
+            retracted. **Observed behaviour, not a documented AWS contract**: if AgentCore changes what it
+            logs, this finds nothing (``RecordsWithoutAnswer`` rises), and the hooks are unaffected.
+
+            Which records are answers: an ``output`` message from the assistant whose content is text with
+            no tool call, and which is not a tool's result (tool records carry the tool-use id) nor an earlier
+            answer of the session, which AgentCore logs again without a ``finish_reason``. Two records hold each
+            answer; it is sent once for each prompt (measured on a live harness, 2026-12-26).
+
+            CloudWatch Logs can deliver the same records twice, and Lambda runs a delivery again when the
+            function times out. Straiker recognises an answer it already has in the session and records it once;
+            the metrics below count both.
+
+            Environment (as the hook function's): STRAIKER_API_KEY_SECRET_ARN, STRAIKER_API_KEY (tests
+            only), STRAIKER_DETECT_URL, STRAIKER_TIMEOUT_MS (default 10000), APPLICATION_NAME,
+            APPLICATION_NAME_BY_HARNESS, METRIC_NAMESPACE (default Straiker/AgentCoreHarness),
+            MAX_ANSWER_CHARS (default 100000). Never logs prompts or answers: one JSON line per answer with the
+            session id, the verdict and timings, and one per delivery that held other records.
+            """
+            from __future__ import annotations
+
+            import base64
+            import gzip
+            import hashlib
+            import http.client
+            import json
+            import os
+            import re
+            import time
+            import urllib.parse
+
+            VERSION = "0.2.0"
+            DETECT_URL = os.environ.get("STRAIKER_DETECT_URL", "https://api.prod.straiker.ai/api/v3/detect")
+            NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Straiker/AgentCoreHarness")
+            FUNCTION_NAME = os.environ.get("AWS_LAMBDA_FUNCTION_NAME", "local")
+            TELEMETRY_SCOPE = "strands.telemetry.tracer"
+            KEY_TTL_S = 300
+            FILTER = re.compile(r"^straiker-final-answer-([A-Za-z0-9_-]{1,128})$")  # the harness ID, put there by the stack
+
+
+            def _int_env(name: str, default: int, low: int, high: int) -> int:
+                try:
+                    value = int(float(os.environ.get(name, default)))
+                except (TypeError, ValueError, OverflowError):
+                    value = default
+                return max(low, min(high, value))
+
+
+            TIMEOUT_S = _int_env("STRAIKER_TIMEOUT_MS", 10000, 1000, 25000) / 1000.0
+            MAX_ANSWER_CHARS = _int_env("MAX_ANSWER_CHARS", 100000, 1000, 2000000)
+            _key: dict = {}
+
+
+            def _app_name(value) -> str:
+                return re.sub(r"[^A-Za-z0-9._ -]", "-", str(value or "")).strip()[:128]
+
+
+            APPLICATION_NAME = _app_name(os.environ.get("APPLICATION_NAME", ""))
+            try:
+                NAME_BY_HARNESS = json.loads(os.environ.get("APPLICATION_NAME_BY_HARNESS") or "{}")
+            except ValueError:
+                NAME_BY_HARNESS = {}
+            if not isinstance(NAME_BY_HARNESS, dict):
+                NAME_BY_HARNESS = {}
+
+
+            def application_for(hid, name):
+                """The name the hooks send for this harness, or None. A delivery has no harness ARN, so a setting
+                by ARN is matched on the ID at its end."""
+                by = {str(k).rsplit("/", 1)[-1]: v for k, v in NAME_BY_HARNESS.items() if isinstance(v, str) and _app_name(v)}
+                return _app_name(by.get(hid) or by.get(name) or APPLICATION_NAME or name) or None
+
+
+            def _api_key() -> str:
+                if _key.get("value") and time.time() - _key["at"] < KEY_TTL_S:
+                    return _key["value"]
+                value = os.environ.get("STRAIKER_API_KEY", "").strip()
+                secret = os.environ.get("STRAIKER_API_KEY_SECRET_ARN")
+                if not value and secret:
+                    import boto3
+                    from botocore.config import Config
+
+                    client = boto3.client("secretsmanager", config=Config(
+                        connect_timeout=1, read_timeout=1, retries={"total_max_attempts": 2, "mode": "standard"}))
+                    value = str(client.get_secret_value(SecretId=secret)["SecretString"]).strip()
+                if not value:
+                    raise RuntimeError("no Straiker key is configured")
+                _key.update(value=value, at=time.time())
+                return value
+
+
+            def delivery(event) -> dict:
+                """A CloudWatch Logs subscription delivery (gzipped, base64), or {} when it holds no records."""
+                data = ((event or {}).get("awslogs") or {}).get("data")
+                doc = json.loads(gzip.decompress(base64.b64decode(data))) if data else {}
+                return doc if doc.get("messageType") == "DATA_MESSAGE" else {}  # CONTROL_MESSAGE: CloudWatch checking the destination
+
+
+            def harness_of(doc: dict):
+                """(harness ID, harness name) of a delivery. The ID comes from the name of the filter the stack put
+                on the harness's log group, and is None for a filter added by hand. The name then comes from the
+                log group, ``.../runtimes/harness_<name>-<suffix>-DEFAULT``."""
+                for name in doc.get("subscriptionFilters") or []:
+                    m = FILTER.match(str(name))
+                    if m:
+                        return m.group(1), re.sub(r"-[A-Za-z0-9]{10}$", "", m.group(1))
+                m = re.search(r"/runtimes/harness_([A-Za-z0-9_]+)-[A-Za-z0-9]{10}-DEFAULT$", str(doc.get("logGroup") or ""))
+                return None, m.group(1) if m else None
+
+
+            def records(doc: dict) -> list:
+                """The log records of a delivery."""
+                out = []
+                for e in doc.get("logEvents") or []:
+                    try:
+                        out.append(json.loads(e.get("message") or ""))
+                    except ValueError:
+                        continue
+                return out
+
+
+            def _blocks(content) -> list:
+                """Content blocks out of the shapes the telemetry uses: a list of blocks, a JSON string of
+                them, a dict holding them under ``message`` or ``content``, or plain text."""
+                if isinstance(content, str):
+                    text = content.strip()
+                    if text[:1] in ("[", "{"):
+                        try:
+                            return _blocks(json.loads(text))
+                        except ValueError:
+                            pass
+                    return [{"text": content}] if content else []
+                if isinstance(content, list):
+                    out = []
+                    for item in content:
+                        out += _blocks(item) if not isinstance(item, dict) or "text" not in item else [item]
+                    return out
+                if isinstance(content, dict):
+                    if "toolUse" in content or "text" in content:
+                        return [content]
+                    for key in ("message", "content"):
+                        if key in content:
+                            return _blocks(content[key])
+                return []
+
+
+            def _text(content) -> str:
+                return "\n".join(str(b["text"]) for b in _blocks(content) if isinstance(b, dict) and "text" in b)
+
+
+            def answer_of(record: dict):
+                """(session id, answer) for a record that carries a final answer, else None."""
+                if not isinstance(record, dict) or (record.get("scope") or {}).get("name") != TELEMETRY_SCOPE:
+                    return None
+                session = str((record.get("attributes") or {}).get("session.id") or "").strip()
+                body = record.get("body")
+                if not session or not isinstance(body, dict):
+                    return None
+                answer = None
+                for m in ((body.get("output") or {}).get("messages") or []):
+                    if not isinstance(m, dict) or m.get("role") != "assistant":
+                        continue
+                    content = m.get("content")
+                    if isinstance(content, dict) and content.get("id"):
+                        continue  # a tool's result, filed under its tool-use id
+                    if isinstance(content, dict) and not content.get("finish_reason"):
+                        continue  # an earlier answer, logged again with this prompt
+                    blocks = _blocks(content)
+                    if any(isinstance(b, dict) and "toolUse" in b for b in blocks):
+                        continue  # the model asking for a tool: not an answer
+                    text = _text(content).strip()  # one of an answer's two records adds a line break
+                    if text:
+                        answer = text
+                if answer is None:
+                    return None
+                return session, answer[:MAX_ANSWER_CHARS]
+
+
+            def turn(session: str, answer: str) -> dict:
+                return {"messages": [{"role": "assistant", "content": [{"type": "text", "text": answer}]}], "session_id": session}
+
+
+            def post(payload: dict, session: str, hid=None, name=None, trace=None) -> dict:
+                url = urllib.parse.urlsplit(DETECT_URL)
+                cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+                conn = cls(url.hostname, url.port, timeout=TIMEOUT_S)
+                headers = {"Authorization": "Bearer " + _api_key(), "Content-Type": "application/json",
+                           "X-S6r-Session": re.sub(r"[^\x20-\x7e]", "?", session)[:256]}
+                app = application_for(hid, name)
+                if app:
+                    headers["X-S6r-Agent"] = app
+                if hid:
+                    headers["X-S6r-Agent-Id"] = hid
+                trace = str(trace or "")
+                if re.fullmatch(r"[0-9a-f]{32}", trace) and trace.strip("0"):
+                    headers["X-S6r-Trace-Id"] = trace  # the hooks of the same prompt send the same one
+                try:
+                    conn.request("POST", url.path or "/", body=json.dumps(payload).encode(), headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                finally:
+                    conn.close()
+                if resp.status != 200:
+                    raise RuntimeError("Straiker answered HTTP %d" % resp.status)
+                return json.loads(raw)
+
+
+            def blocked(answer: dict) -> tuple:
+                """(block, action, controls) from either reply shape."""
+                s = answer.get("straiker") if isinstance(answer.get("straiker"), dict) else {}
+                hso = answer.get("hookSpecificOutput") if isinstance(answer.get("hookSpecificOutput"), dict) else {}
+                action = answer.get("action") or s.get("action")
+                block = (str(action).lower() == "block" or bool(answer.get("blocked_by")) or bool(s.get("blocked_by"))
+                         or str(hso.get("permissionDecision", "")).lower() == "deny")
+                return block, action, answer.get("controls") or s.get("controls")
+
+
+            def _emit(log: dict, values: dict) -> None:
+                """One log line, with its metrics in CloudWatch Embedded Metric Format."""
+                print(json.dumps({**log, **values, "FunctionName": FUNCTION_NAME, "_aws": {
+                    "Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
+                        "Namespace": NAMESPACE, "Dimensions": [["FunctionName"]],
+                        "Metrics": [{"Name": n, "Unit": "Count"} for n in values]}]}}, default=str))
+
+
+            def lambda_handler(event, context):
+                doc = delivery(event)
+                recs, (hid, name) = records(doc), harness_of(doc)
+                seen, sent, findings, without = set(), 0, 0, 0
+                for rec in recs:
+                    found = answer_of(rec)
+                    if found is None:
+                        without += 1
+                        continue
+                    session, answer = found
+                    # One trace is one prompt: the same answer to two prompts is two answers.
+                    key = (session, rec.get("traceId"), hashlib.sha256(answer.encode("utf-8", "replace")).hexdigest())
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    log = {"straiker": "agentcore-harness-final-answer", "version": VERSION, "session": session,
+                           "answer_chars": len(answer)}
+                    t0 = time.monotonic()
+                    try:
+                        reply = post(turn(session, answer), session, hid, name, rec.get("traceId"))
+                        block, action, controls = blocked(reply)
+                        log.update(action=action, controls=controls, blocked=block,
+                                   turn_id=reply.get("turn_id") or (reply.get("straiker") or {}).get("turn_id"))
+                        findings += 1 if (block or str(action).lower() == "detect") else 0
+                    except Exception as exc:  # detect-only: an error is counted and logged, never retried here
+                        block = False
+                        log["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
+                    log["straiker_ms"] = round((time.monotonic() - t0) * 1000)
+                    _emit(log, {"FinalAnswers": 1, "FinalAnswerBlocks": 1 if block else 0,
+                                "FinalAnswerErrors": 1 if "error" in log else 0})
+                    sent += 1
+                if without:
+                    _emit({"straiker": "agentcore-harness-log-delivery", "version": VERSION, "records": len(recs)},
+                          {"RecordsWithoutAnswer": without})
+                return {"records": len(recs), "answers_sent": sent, "findings": findings, "records_without_answer": without}
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  # CloudWatch Logs delivers the harnesses' runtime log records to the monitor.
+  StraikerMonitorInvokePermission:
+    Type: AWS::Lambda::Permission
+    Condition: MonitorOn
+    Properties:
+      FunctionName: !Ref StraikerMonitorFunction
+      Action: lambda:InvokeFunction
+      Principal: logs.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*"
+
+  StraikerFinalAnswerAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitorOn
+    Properties:
+      AlarmDescription: >
+        Straiker blocked a harness agent's final answer after the user received it (detect only).
+      Namespace: Straiker/AgentCoreHarness
+      MetricName: FinalAnswerBlocks
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StraikerMonitorFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  StraikerUnavailableAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        Straiker was unavailable or refused the key. Steps were stopped (fail closed), or let
+        through unchecked (fail open) when Straiker was unavailable.
+      Namespace: Straiker/AgentCoreHarness
+      MetricName: StraikerErrors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref StraikerHookFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+  # The function failing or being throttled: AgentCore then applies the hooks' failure mode.
+  StraikerHookErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: >
+        The Straiker hook function failed, timed out or was throttled. AgentCore applied the hooks'
+        failure mode (deny unless FailOpen) to those steps.
+      Metrics:
+        - Id: errors
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Errors
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref StraikerHookFunction
+            Period: 300
+            Stat: Sum
+        - Id: throttles
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/Lambda
+              MetricName: Throttles
+              Dimensions:
+                - Name: FunctionName
+                  Value: !Ref StraikerHookFunction
+            Period: 300
+            Stat: Sum
+        - Id: failures
+          Expression: "FILL(errors, 0) + FILL(throttles, 0)"
+          Label: Hook function errors and throttles
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmTopic, [!Ref AlarmTopicArn], !Ref AWS::NoValue]
+      Tags:
+        - Key: straiker:integration
+          Value: agentcore-harness
+
+Outputs:
+  HookFunctionArn:
+    Description: ARN of the hook Lambda function (the hooks' target).
+    Value: !GetAtt StraikerHookFunction.Arn
+  HookTarget:
+    Description: >
+      The hooks' Lambda target, for harnesses you configure yourself (CDK, Terraform, the AgentCore
+      CLI). Add one hook per event, named straiker_before_invocation, straiker_before_tool_call,
+      straiker_after_tool_call and straiker_after_invocation.
+    Value: !Sub
+      - '{"lambda":{"arn":"${Arn}","timeoutSeconds":35,"failureMode":"${Mode}"}}'
+      - Arn: !GetAtt StraikerHookFunction.Arn
+        Mode: !If [FailOpenOn, allow, deny]
+  ExecutionRoleStatement:
+    Description: >
+      IAM statement for the execution role of a harness you attach yourself (the stack grants the
+      roles of the harnesses it attaches on the function's resource policy instead).
+    Value: !Sub '{"Sid":"InvokeStraikerHarnessHook","Effect":"Allow","Action":"lambda:InvokeFunction","Resource":"${StraikerHookFunction.Arn}"}'
+  AttachedHarnessIds:
+    Description: AgentCore harnesses the stack added the hooks to.
+    Value: !If [HasHarnesses, !GetAtt StraikerHarnessHooks.AttachedHarnessIds, ""]
+  MonitoredHarnessIds:
+    Description: Harnesses whose final answers the monitor sends to Straiker (with FinalAnswerMonitor true).
+    Value: !If [HasHarnesses, !GetAtt StraikerHarnessHooks.MonitoredHarnessIds, ""]
+  UnmonitoredHarnessIds:
+    Description: >
+      Attached harnesses the monitor could not be added to (with FinalAnswerMonitor true). Their hooks
+      work, and their final answers are not sent. The attach function's log says why for each one.
+    Value: !If [HasHarnesses, !GetAtt StraikerHarnessHooks.UnmonitoredHarnessIds, ""]
+  StraikerApiKeySecretArn:
+    Description: Secrets Manager secret the hook reads the Straiker key from.
+    Value: !If [CreateSecret, !Ref StraikerApiKeySecret, !Ref ExistingSecretArn]
+  HookLogGroupName:
+    Description: CloudWatch Logs group with one line per hook invocation (no content).
+    Value: !Ref StraikerHookLogGroup
+  MetricNamespace:
+    Description: CloudWatch namespace of the hook's metrics.
+    Value: Straiker/AgentCoreHarness
+  StraikerUnavailableAlarmName:
+    Description: Alarm that fires when Straiker could not answer or refused the key.
+    Value: !Ref StraikerUnavailableAlarm
+  HookErrorsAlarmName:
+    Description: Alarm that fires when the hook function fails, times out or is throttled.
+    Value: !Ref StraikerHookErrorsAlarm
+  MonitorFunctionArn:
+    Description: The final-answer monitor function (with FinalAnswerMonitor true), for subscription filters you add yourself.
+    Value: !If [MonitorOn, !GetAtt StraikerMonitorFunction.Arn, ""]
+  PayloadMode:
+    Description: How hook events are sent to Straiker.
+    Value: !Ref PayloadMode
+  Version:
+    Description: Release of the Straiker harness hook.
+    Value: "0.2.0"
