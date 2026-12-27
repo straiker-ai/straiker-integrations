@@ -55,6 +55,7 @@ Resources:
               - bedrock:ListTagsForResource
               - bedrock-agentcore:ListAgentRuntimes
               - bedrock-agentcore:GetAgentRuntime
+              - bedrock-agentcore:ListAgentRuntimeEndpoints
               - bedrock-agentcore:ListHarnesses
               - bedrock-agentcore:GetHarness
               - bedrock-agentcore:GetMemory
