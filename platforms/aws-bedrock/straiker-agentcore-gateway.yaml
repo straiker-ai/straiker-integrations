@@ -108,8 +108,8 @@ Parameters:
     AllowedPattern: "^[A-Za-z0-9._ -]*$"
     ConstraintDescription: Letters, digits, spaces, dots, underscores and hyphens only.
     Description: >
-      Optional. The application name Straiker files this traffic under. Leave empty to use each
-      gateway's own name.
+      Optional. The name Straiker shows for each gateway in this stack. Each gateway stays its own
+      agent. Leave empty to use each gateway's own name.
 
   AlarmTopicArn:
     Type: String
@@ -305,8 +305,8 @@ Resources:
                                          on Straiker, from its start, the key read and a re-check included
             FAIL_OPEN                    "true": let calls through, unchecked, when Straiker is unavailable
             ALLOW_UNREADABLE             "true": let unreadable calls through, unchecked
-            APPLICATION_NAME             name Straiker files traffic under; default: the gateway's name
-            APPLICATION_NAME_BY_CLIENT   optional JSON {"<jwt client_id>": "<name>"}
+            APPLICATION_NAME             name Straiker shows for the gateway; default: the gateway's name
+            APPLICATION_NAME_BY_CLIENT   optional JSON {"<jwt client_id>": "<name>"}: an agent per client
             MCP_BLOCK_STYLE              "error" (default): JSON-RPC error -32002, as AgentCore Policy
                                          denies a tool call; "result": an isError tool result
             MODEL_BLOCK_STYLE            "reply" (default): HTTP 200 with the block as the assistant's
@@ -1163,6 +1163,36 @@ Resources:
               return m.group(1) if m else gid
 
 
+          def gateway_id(gateway_arn: str | None) -> str | None:
+              """The gateway's own AWS ID, `<name>-<10 character suffix>`, or None when the ARN has none that
+              can go in a header. It tells two gateways with the same name apart."""
+              m = re.match(r"^arn:[^:]+:bedrock-agentcore:[^:]*:[^:]*:gateway/([A-Za-z0-9-]{1,256})$", gateway_arn or "")
+              return m.group(1) if m else None
+
+
+          def harness_call(headers: dict | None) -> dict:
+              """What an AgentCore harness says about the conversation its tool call belongs to: its session
+              id (`session.id` in the `baggage` header, sent beside `harness.id`) and its trace id (from
+              `traceparent`), as headers for Straiker. {} for any other caller.
+
+              A caller can set both headers, so these only say which records belong together. They never
+              replace the interceptor's own session, and no check depends on them."""
+              bag: dict = {}
+              for item in (_header(headers, "baggage") or "").split(","):
+                  key, sep, value = item.partition("=")
+                  if sep:
+                      bag.setdefault(key.strip(), set()).add(urllib.parse.unquote(value.split(";", 1)[0].strip()))
+              if not bag.get("harness.id"):
+                  return {}
+              out, sessions = {}, bag.get("session.id") or set()
+              if len(sessions) == 1 and _PARENT_SESSION.match(next(iter(sessions))):  # two values: neither is known
+                  out["X-S6r-Parent-Session"] = next(iter(sessions))
+              m = re.match(r"^[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-", (_header(headers, "traceparent") or "").strip().lower())
+              if m and m.group(1).strip("0"):
+                  out["X-S6r-Trace-Id"] = m.group(1)
+              return out
+
+
           def principal_user(arn: str) -> str:
               """A user name from the caller's IAM principal. AgentCore Gateway passes an assumed role's
               role ARN, not its session, so the name is the role's (every caller of a role is one user);
@@ -1176,6 +1206,7 @@ Resources:
 
 
           _SAFE_ID = re.compile(r"^[A-Za-z0-9._:@/+=-]{1,128}$")
+          _PARENT_SESSION = re.compile(r"\A[\x21-\x7e]{1,256}\Z")  # AgentCore's session ids are 256 characters at most
 
 
           def header_safe_session(session: str) -> str:
@@ -1229,13 +1260,21 @@ Resources:
                   seed = token or ("%s|%s" % (principal, key_id) if key_id else None)
                   seed = seed or "request|%s" % request_id           # nothing stable: one per request
                   session = "agc-" + hashlib.sha256(seed.encode()).hexdigest()[:24]
-              name = _app_name(NAME_BY_CLIENT.get(str(client_id))) if client_id else None
-              name = name or APPLICATION_NAME or _app_name(gateway_name(gateway_arn)) or "agentcore-gateway"
+              client_name = _app_name(NAME_BY_CLIENT.get(str(client_id))) if client_id else None
+              name = client_name or APPLICATION_NAME or _app_name(gateway_name(gateway_arn)) or "agentcore-gateway"
               user = user or "anonymous"
               if supplied:
                   session = scoped_session(supplied, user, name)
+              # A gateway that names an agent per client has several agents: its own ID would make them one.
               return {"user": user, "session": session, "agent": name, "gateway": gateway_name(gateway_arn),
+                      "agent_id": None if client_name else gateway_id(gateway_arn), "harness": harness_call(headers),
                       "supplied_session": supplied}
+
+
+          def agent_headers(ident: dict, session: str) -> dict:
+              """The headers that file a call in Straiker under the gateway's agent (or ApplicationName)."""
+              return {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session,
+                      **({"X-S6r-Agent-Id": ident["agent_id"]} if ident["agent_id"] else {}), **ident["harness"]}
 
 
           # ------------------------------------------------------------------ MCP
@@ -1482,7 +1521,7 @@ Resources:
               ident = identity(request, gateway_arn, request_id, log)
               params = rpc.get("params") if isinstance(rpc.get("params"), dict) else {}
               log.update(user=ident["user"], session=ident["session"], agent=ident["agent"], tool=str(params.get("name")))
-              headers = {"X-S6r-Agent": ident["agent"], "X-S6r-Session": ident["session"]}
+              headers = agent_headers(ident, ident["session"])
               result_headers = {**headers, "X-Straiker-Phase": "response-sync"}
 
               def turn_check(turn, hdrs, lg=None):
@@ -2719,7 +2758,7 @@ Resources:
               log.update(dialect=dialect, family=family, model=model, stream=stream, user=ident["user"], session=session,
                          client=client, agent=None if client else ident["agent"])
               headers = ({"X-S6r-Client": client, "X-Claude-Code-Session-Id": session} if client
-                         else {"X-S6r-Agent": ident["agent"], "X-S6r-Session": session})
+                         else agent_headers(ident, session))
               # A re-check runs under the same identity as the call: a coding agent's policy for a coding
               # agent's call (its controls apply), the application's otherwise.
               recheck_headers = headers
@@ -3038,7 +3077,7 @@ Resources:
           of gateways that would.
 
           Resource properties: InterceptorArn, GatewayIdentifiers (gateway ids), Region; or Action: Lookup,
-          Returns and GatewayIdentifiers.
+          Returns, Separator and GatewayIdentifiers.
           """
           import hashlib
           import json
@@ -3462,8 +3501,9 @@ Resources:
               size = len(response_body(event, context, "SUCCESS", data))
               if size <= MAX_RESPONSE_BYTES:
                   return None
-              named = len(ids(event.get("ResourceProperties") or {}, ""))
-              listed = max(1, max(len(str(v).split(",")) for v in data.values()) if data else 1)
+              props = event.get("ResourceProperties") or {}
+              named = len(ids(props, ""))
+              listed = max(1, max(len(str(v).split(separator(props))) for v in data.values()) if data else 1)
               per = (size - len(response_body(event, context, "SUCCESS", {k: "" for k in data}))) / float(listed)
               fit = int((MAX_RESPONSE_BYTES - (size - per * listed)) // per) if per else 0
               return ("The %s answer for %d gateways is %d bytes, over CloudFormation's limit of %d bytes for a custom "
@@ -3512,6 +3552,17 @@ Resources:
 
 
           LOOKUP_RETURNS = ("GatewayArns", "RoleArns")
+          # What a lookup puts between the ARNs of its list, by the Separator property. A role's name or path
+          # may hold a comma and never a space, so the template asks for a space. A comma without the
+          # property: a stack made from an earlier template splits on one.
+          SEPARATORS = {"space": " ", "comma": ","}
+
+
+          def separator(props) -> str:
+              named = props.get("Separator") or "comma"
+              if named not in SEPARATORS:
+                  raise ValueError("Separator must be one of %s" % ", ".join(SEPARATORS))
+              return SEPARATORS[named]
 
 
           def lookup(event, api, region, rolling_back=False, deadline=None):
@@ -3527,7 +3578,8 @@ Resources:
                   raise ValueError("Returns must be one of %s" % ", ".join(LOOKUP_RETURNS))
               if event["RequestType"] == "Delete":
                   return {r: "" for r in returns}
-              wanted = ids(event.get("ResourceProperties") or {}, region)
+              sep = separator(props)
+              wanted = ids(props, region)
               old = ids(event.get("OldResourceProperties") or {}, region) if event["RequestType"] == "Update" else []
               wanted += [g for g in old if g not in wanted]
               gateways, roles = [], []
@@ -3546,7 +3598,7 @@ Resources:
               if not gateways:
                   out = _placeholders(event, region)
               else:
-                  out = {"GatewayArns": ",".join(gateways), "RoleArns": ",".join(roles) or _placeholders(event, region)["RoleArns"]}
+                  out = {"GatewayArns": sep.join(gateways), "RoleArns": sep.join(roles) or _placeholders(event, region)["RoleArns"]}
               return {r: out[r] for r in returns}
 
 
@@ -3638,6 +3690,7 @@ Resources:
       ServiceToken: !GetAtt StraikerAttachFunction.Arn
       Action: Lookup
       Returns: GatewayArns
+      Separator: space
       GatewayIdentifiers: !Ref GatewayIdentifiers
       Region: !Ref AWS::Region
 
@@ -3647,6 +3700,7 @@ Resources:
       ServiceToken: !GetAtt StraikerAttachFunction.Arn
       Action: Lookup
       Returns: RoleArns
+      Separator: space  # an IAM role's name or path may hold a comma, never a space
       GatewayIdentifiers: !Ref GatewayIdentifiers
       Region: !Ref AWS::Region
 
@@ -3662,12 +3716,12 @@ Resources:
           - Sid: UpdateNamedGateways
             Effect: Allow
             Action: bedrock-agentcore:UpdateGateway
-            Resource: !Split [",", !GetAtt StraikerGatewayLookup.GatewayArns]
+            Resource: !Split [" ", !GetAtt StraikerGatewayLookup.GatewayArns]
           # UpdateGateway re-sends each gateway's own service role unchanged.
           - Sid: PassTheirServiceRoles
             Effect: Allow
             Action: iam:PassRole
-            Resource: !Split [",", !GetAtt StraikerGatewayRoleLookup.RoleArns]
+            Resource: !Split [" ", !GetAtt StraikerGatewayRoleLookup.RoleArns]
             Condition:
               StringEquals:
                 iam:PassedToService: bedrock-agentcore.amazonaws.com
@@ -3679,7 +3733,7 @@ Resources:
             Resource: !GetAtt StraikerInterceptorFunction.Arn
             Condition:
               StringEquals:
-                lambda:Principal: !Split [",", !GetAtt StraikerGatewayRoleLookup.RoleArns]
+                lambda:Principal: !Split [" ", !GetAtt StraikerGatewayRoleLookup.RoleArns]
 
   StraikerGatewayAttachment:
     Type: Custom::StraikerAgentCoreInterceptor
