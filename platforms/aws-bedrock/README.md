@@ -109,7 +109,7 @@ AgentCore runtime is still stopped by its resource policy).
 
 Two optional stacks have Straiker check AgentCore traffic while your agents run. They are separate from
 the stacks above and need no Straiker role in your account: each runs Lambda functions in your account
-that send what they check to the Straiker Detect API, with the Straiker API key you paste into the
+that send what they check to the Straiker Detect API, with the live-check key you paste into the
 stack. The key is a `NoEcho` parameter, stored in a new Secrets Manager secret (or pass
 `ExistingSecretArn`).
 
@@ -122,6 +122,9 @@ A harness that calls tools through a protected gateway can have both: the tool c
 each. Agents you deploy on AgentCore Runtime from your own code have no lifecycle hooks, so the harness
 stack does not apply to them.
 
+- **Your Straiker policy decides what is stopped.** The table says what each stack can block. With the
+  default policy, calls to known malicious addresses are blocked, and most other checks, prompt injection
+  and harmful content included, only record what they find until you set them to block.
 - **US production only for now.** Both stacks send to `https://api.prod.straiker.ai/api/v3/detect` unless
   you change `StraikerDetectUrl`. A key from another Straiker environment is refused there, and a refused
   key stops every call.
@@ -178,7 +181,12 @@ What it does not cover:
 - **The agent's final answer cannot be blocked.** AgentCore gives hooks no model output, so the answer is
   read from the harness's logs after the user has received it: Straiker can alert on it, not stop it. This
   relies on what AgentCore logs today, not on a documented contract. The stack's `MonitoredHarnessIds` and
-  `UnmonitoredHarnessIds` outputs say which harnesses it reads answers from.
+  `UnmonitoredHarnessIds` outputs say which harnesses it reads answers from. CloudWatch Logs allows five
+  subscription filters on a log group and this uses one, so a harness whose log group is full is listed in
+  `UnmonitoredHarnessIds`. Its hooks still work.
+- **AgentCore passes a hook at most 64 KiB.** A request whose messages were cut to that size is stopped
+  (`TruncatedPrompt`, `deny` by default). Of a longer tool call or result, only the part that arrives is
+  checked (`Truncated`, `check` by default; `deny` stops it instead).
 - **A caller can override the harness's settings for one call.** `InvokeHarness` accepts a system prompt,
   tools and a model of the caller's own, and AgentCore passes hooks only the messages. Allow
   `bedrock-agentcore:InvokeHarness` only for the application that builds the requests, not for end users.
@@ -198,8 +206,10 @@ function so that harness never calls a deleted function; delete the stack again 
 - Permission to create IAM roles (or users), managed policies and CloudFormation stacks
   (`CAPABILITY_NAMED_IAM`) in the AWS account.
 - The S3 bucket ARNs and prefixes where Bedrock writes invocation logs, if you want logs read.
-- For a runtime guardrails stack: a Straiker API key from the Straiker console, permission to create IAM
-  resources and Lambda functions, and the gateway or harness IDs (the last part of each ARN).
+- For a runtime guardrails stack: permission to create IAM resources and Lambda functions, the gateway or
+  harness IDs (the last part of each ARN), and the live-check key, which the Straiker console shows when
+  you choose **Protect** on your Amazon Bedrock connection. If your console has no **Protection** tab, use
+  the key of a **Custom Gateway** integration. A wrong key is refused, and then every call is stopped.
 
 ## Run it
 
@@ -207,8 +217,8 @@ function so that harness never calls a deleted function; delete the stack again 
    enter your **S3 Bucket ARN** and **Prefix** values.
 2. Open the CloudFormation link the console gives you. Check that the template's resources and
    policy match the tables above, then create the stack.
-3. For runtime guardrails, create the gateway or harness stack with the IDs to protect and your Straiker
-   API key.
+3. For runtime guardrails, create the gateway or harness stack with the IDs to protect and your
+   live-check key.
 
 A dry run is the CloudFormation review page itself, or a change set: nothing is created until you
 confirm.
