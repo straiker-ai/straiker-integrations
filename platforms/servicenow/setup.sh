@@ -6,8 +6,8 @@
 # test user can chat with your Virtual Agent. Prints the values to paste into the Straiker
 # console. Nothing is sent to Straiker and nothing is written to disk.
 #
-# NOT YET VERIFIED LIVE as a script: the records it creates are the ones a prototype created and
-# measured on a Brazil developer instance (December 2026). See "Not yet verified live" in the README.
+# Run live with --auth oauth --ascend on a Brazil developer instance (December 2026). NOT YET
+# VERIFIED LIVE: --auth password and --rotate. See "Verified live" in the README.
 #
 # Docs: https://github.com/straiker-ai/straiker-integrations/tree/main/platforms/servicenow
 set -euo pipefail
@@ -213,13 +213,15 @@ err_msg() {
   printf '%s' "$m"
 }
 
+# API_HINT, when set, is added to the error: what the failed step leaves behind and how to recover.
+API_HINT=""
 api_ok() {
   case "$API_CODE" in
     2??) return 0 ;;
-    401) die "$INSTANCE refused the admin user name or password ($1)" ;;
-    403) die "access denied while $1. Run as a user with the admin role. ServiceNow said: $(err_msg)" ;;
+    401) die "$INSTANCE refused the admin user name or password ($1)${API_HINT:+. $API_HINT}" ;;
+    403) die "access denied while $1. Run as a user with the admin role. ServiceNow said: $(err_msg)${API_HINT:+. $API_HINT}" ;;
     3??) die "$INSTANCE answered $1 with a redirect (HTTP $API_CODE); use the instance's own URL" ;;
-    *) die "$1 failed: HTTP $API_CODE $(err_msg)" ;;
+    *) die "$1 failed: HTTP $API_CODE $(err_msg)${API_HINT:+. $API_HINT}" ;;
   esac
 }
 
@@ -253,16 +255,16 @@ jf() { printf '%s' "$1" | jq -r --arg k "$2" '.[$k] // empty'; }
 exec 3>&1
 PLAN_STEP=0
 W_ID=""
-# write METHOD TABLE SYS_ID BODY WHAT: a change. Under --dry-run it is printed (fd 3, so a caller
+# write METHOD TABLE SYS_ID BODY WHAT [QUERY]: a change. QUERY adds request parameters. Under --dry-run it is printed (fd 3, so a caller
 # cannot hide it); otherwise it runs, and W_ID is the record's sys_id. Callers never pass a real
 # secret in a dry run, so the plan shows none.
 write() {
-  local method="$1" table="$2" id="$3" body="$4" what="$5"
+  local method="$1" table="$2" id="$3" body="$4" what="$5" query="${6:-}"
   local path="/api/now/table/$table${id:+/$id}"
   W_ID=""
   if [[ "$DRY_RUN" == 1 ]]; then
     PLAN_STEP=$((PLAN_STEP + 1))
-    printf '  %2d. %s %s   # %s\n' "$PLAN_STEP" "$method" "$path" "$what" >&3
+    printf '  %2d. %s %s%s   # %s\n' "$PLAN_STEP" "$method" "$path" "${query:+?$query}" "$what" >&3
     if [[ -n "$body" ]]; then
       printf '      %s\n' "$(printf '%s' "$body" | jq -c 'del(.script)')" >&3
       if printf '%s' "$body" | jq -e 'has("script")' >/dev/null; then
@@ -273,7 +275,7 @@ write() {
     W_ID="${id:-<sys_id of the new $table record>}"
     return 0
   fi
-  api "$method" "$path?sysparm_fields=sys_id&sysparm_exclude_reference_link=true" "$body"
+  api "$method" "$path?sysparm_fields=sys_id&sysparm_exclude_reference_link=true${query:+&$query}" "$body"
   api_ok "$what"
   W_ID="${id:-$(printf '%s' "$API_BODY" | jq -r '.result.sys_id // empty' 2>/dev/null || true)}"
   [[ "$W_ID" =~ $SYSID_RE ]] || die "unexpected response to: $what"
@@ -482,13 +484,23 @@ grant_role() { # UID NAME ROLE
   write POST sys_user_has_role "" "$(jq -nc --arg u "$uid" --arg r "$rid" '{user: $u, role: $r}')" "grant $role to $name"
 }
 
+# set_client_secret SYS_ID APP SECRET HINT: PATCH the secret as a display value, which ServiceNow
+# encrypts. On failure, stops and says what state the application is left in.
+set_client_secret() {
+  API_HINT="The OAuth application '$2' exists, but $4"
+  write PATCH oauth_entity "$1" "$(json_with_secret client_secret "$3" '{}')" "set the client secret of '$2'" \
+    'sysparm_input_display_value=true'
+  API_HINT=""
+}
+
 O_CLIENT_ID=""
 O_SECRET=""
 # ensure_oauth UID NAME LABEL: one OAuth client-credentials application whose OAuth Application
 # User is the account. Sets O_CLIENT_ID, O_SECRET (empty when unchanged).
 ensure_oauth() {
   local uid="$1" name="$2" app="Straiker $3 ($2)" row s body
-  O_CLIENT_ID=""; O_SECRET="";   row="$(one oauth_entity "name=$app" 'sys_id,client_id,user,comments,active,type')"
+  O_CLIENT_ID=""; O_SECRET=""
+  row="$(one oauth_entity "name=$app" 'sys_id,client_id,user,comments,active,type')"
   if [[ -n "$row" ]]; then
     [[ "$(jf "$row" comments)" == *"$MARK"* ]] || die "an OAuth application named '$app' exists that setup did not create; rename or remove it"
     [[ "$(jf "$row" user)" == "$uid" && "$(jf "$row" type)" == client ]] \
@@ -498,7 +510,7 @@ ensure_oauth() {
     note "reusing OAuth application '$app' (client ID $O_CLIENT_ID)"
     if [[ "$ROTATE" == 1 ]]; then
       s="$(secret 'client secret')"
-      write PATCH oauth_entity "$(jf "$row" sys_id)" "$(json_with_secret client_secret "$s" '{}')" "set a new client secret on '$app'"
+      set_client_secret "$(jf "$row" sys_id)" "$app" "$s" "the old secret may no longer work; re-run with --rotate"
       O_SECRET="$s"
     fi
     return 0
@@ -506,13 +518,15 @@ ensure_oauth() {
   # Fields of an inbound OAuth client (System OAuth > Application Registry > "Create an OAuth API
   # endpoint for external clients"): type "client", the OAuth Application User in "user", which
   # the client-credentials grant signs in as. The secret is generated here, so it is known
-  # without reading a password2 field back.
-  s="$(secret 'client secret')"
+  # without reading a password2 field back. It is set by a PATCH after the create: measured on
+  # Brazil, a client_secret sent in the create is stored unusably (token requests fail with
+  # access_denied), while one set afterwards works.
   body="$(jq -nc --arg n "$app" --arg u "$uid" --arg a "$name" --arg m "$MARK" '{name: $n, type: "client", user: $u,
     inbound_grant_type: "client_credential", public_client: "false", active: "true",
     comments: ($m + " Client-credentials grant for the Straiker account " + $a + ".")}')"
-  body="$(json_with_secret client_secret "$s" "\$b" --argjson b "$body")"
   write POST oauth_entity "" "$body" "create OAuth application '$app' (client credentials, OAuth Application User $name)"
+  s="$(secret 'client secret')"
+  set_client_secret "$W_ID" "$app" "$s" "it has no usable secret: re-run with --rotate to set one, or delete '$app' and re-run"
   if [[ "$DRY_RUN" == 1 ]]; then
     O_CLIENT_ID="<generated by ServiceNow>"
   else

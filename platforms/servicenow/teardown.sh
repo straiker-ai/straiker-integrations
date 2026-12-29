@@ -245,7 +245,7 @@ done
 # A user is setup's when it is web-service-only, named Straiker <label>, and holds no direct
 # role beyond those setup grants. Deleting it also removes its role grants.
 user_plan() { # NAME LABEL ALLOWED_ROLES
-  local name="$1" label="$2" allowed="$3 snc_internal" row uid r extra="" app arow
+  local name="$1" label="$2" allowed="$3 snc_internal" row uid r m extra="" app arow
   row="$(one sys_user "user_name=$name" 'sys_id,web_service_access_only,first_name,last_name')"
   USER_ID=""
   [[ -n "$row" ]] || return 0
@@ -254,6 +254,10 @@ user_plan() { # NAME LABEL ALLOWED_ROLES
   arow="$(one oauth_entity "name=$app" 'sys_id,user,comments')"
   if [[ -n "$arow" ]]; then
     if [[ "$(jf "$arow" comments)" == *"$MARK"* && "$(jf "$arow" user)" == "$uid" ]]; then
+      # Auth scopes someone added to the application by hand go first, so none is left dangling.
+      for m in $(rows oauth_entity_auth_scope_mapping "oauth_entity=$(jf "$arow" sys_id)" sys_id 100 | jq -r '.[].sys_id'); do
+        plan DELETE oauth_entity_auth_scope_mapping "$m" "" "delete auth scope mapping $m of OAuth application '$app'"
+      done
       plan DELETE oauth_entity "$(jf "$arow" sys_id)" "" "delete OAuth application '$app' (its client ID and secret stop working)"
     else
       keep "OAuth application '$app': setup did not create it, or it belongs to another user"

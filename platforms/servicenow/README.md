@@ -106,7 +106,7 @@ create (it marks its records in their description). It restores a rule that was 
 
 | Item | Where | Why |
 | --- | --- | --- |
-| OAuth application **Straiker Discover (`<discover>`)**: type OAuth Client (`type = client`), **OAuth Application User** (`user`) = `<discover>`, inbound grant type Client Credentials (`inbound_grant_type = client_credential`), not public, active, with a random client secret | `oauth_entity` (System OAuth > Application Registry) | Straiker gets a token with the client-credentials grant (`POST /oauth_token.do`) and acts as `<discover>`. |
+| OAuth application **Straiker Discover (`<discover>`)**: type OAuth Client (`type = client`), **OAuth Application User** (`user`) = `<discover>`, inbound grant type Client Credentials (`inbound_grant_type = client_credential`), not public, active. A random client secret is then set on it (see below) | `oauth_entity` (System OAuth > Application Registry) | Straiker gets a token with the client-credentials grant (`POST /oauth_token.do`) and acts as `<discover>`. |
 | OAuth application **Straiker Ascend (`<ascend>`)**, the same with `<ascend>`, only with `--ascend` | `oauth_entity` | The same for Ascend. |
 | System property `glide.oauth.inbound.client.credential.grant_type.enabled` = `true`, **only with `--enable-client-credentials`** (created if missing) | `sys_properties` | ServiceNow refuses client-credentials tokens until it is true. It is **instance-wide**: every OAuth client with an OAuth Application User may then use the grant. Without the flag, setup reports its value and leaves it. |
 
@@ -115,7 +115,10 @@ clients"). ServiceNow documents that the client-credentials grant needs the syst
 OAuth Application User on the client record ([Client Credentials](https://docs.servicenow.com/bundle/xanadu-platform-security/page/integrate/authentication/concept/client-credentials.html)),
 and the token request ([client credentials grant workflow](https://www.servicenow.com/docs/r/platform-security/authentication/client-credentials-grant-workflow.html), Brazil).
 The field names (`type`, `user`, `inbound_grant_type`, `client_secret`) were read from the
-`oauth_entity` dictionary of a Brazil instance. To narrow what a token may call, you can add a
+`oauth_entity` dictionary of a Brazil instance. Setup creates the application first and then sets
+`client_secret` with a separate update (`PATCH ...?sysparm_input_display_value=true`): measured on
+Brazil, a secret sent in the create request is not stored usably, and token requests fail with
+`access_denied`. Tokens are ServiceNow's default opaque tokens; no auth scope is needed. To narrow what a token may call, you can add a
 REST API Auth Scope to each application (for Discover, `GET` on `/api/now/table`).
 
 The scripts never grant an admin role, never change ACLs, never create a password for the admin,
@@ -202,19 +205,29 @@ before the first change, so a refusal leaves the instance as it was.
 Credentials are printed once, to stdout only. Do not redirect them to a file or paste them into
 tickets or chat.
 
+### Verified live
+
+On a ServiceNow Brazil (patch 2m) developer instance with Virtual Agent API 4.4.4, in December 2026:
+
+- `setup.sh --auth oauth --ascend --enable-client-credentials` created every record above and read
+  the provider application and channel back.
+- The **client-credentials grant**: with the client secret set after the create, the instance
+  issued tokens for both applications (`POST /oauth_token.do`), as opaque tokens with no auth scope
+  mapping. With its token, Discover read `sys_cs_topic`, `sn_nowassist_skill_config` and
+  `sys_generative_ai_config`; `sn_aia_agent` answered 400 (no AI Agent Studio on that instance).
+- A **Bearer token on `/api/sn_va_as_service/bot/integration`**: with the Ascend user's token and
+  the Virtual Agent API token, the verify request (`SET_USER_TIMEZONE`) returned 200
+  `{"status":"success"}`, and a wrong Virtual Agent API token returned 401.
+- The guard rules' effect (a request with another user's email runs as `guest`) was measured with
+  the prototype that these records come from.
+
 ### Not yet verified live
 
-The records and the guard rules are the ones a prototype created and measured on a ServiceNow
-Brazil developer instance (Virtual Agent API 4.4.4) in December 2026. These scripts have been run
-against a local stub of the Table API, not yet against a live instance:
-
-- The scripts' own requests, including setting a user's password and an OAuth client secret
-  through the Table API, and teardown's restore of the provider application and channel.
-- OAuth sign-in. The prototype signed in with passwords only (its instance did not allow the
-  client-credentials grant). It is not yet measured that a client-credentials token works for the
-  Table API reads and for the Virtual Agent API, nor whether recent releases still need the system
-  property: the measured Brazil instance has a client-credentials application and no such property.
-- `sn_aia.viewer` and the AI Agent Studio reads: the measured instance has no AI Agent Studio.
+- `teardown.sh` against a live instance, including the restore of the provider application and
+  channel. It has been run against a local stub of the Table API.
+- `--auth password` with these scripts (the prototype measured password sign-in), and `--rotate`.
+- Whether the system property is still required on recent releases: the run above set it.
+- `sn_aia.viewer` and the AI Agent Studio reads: the instance has no AI Agent Studio.
 
 If a step fails, the script prints ServiceNow's error and stops. Fix the cause and re-run.
 
