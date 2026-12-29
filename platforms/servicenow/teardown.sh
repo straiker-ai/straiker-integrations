@@ -119,6 +119,7 @@ if [[ -z "$admin_pw" ]]; then
 fi
 [[ -n "$admin_pw" ]] || die "no admin password given"
 ADMIN_B64="$(printf '%s:%s' "$ADMIN_USER" "$admin_pw" | base64 | tr -d '\n')"
+unset SERVICENOW_ADMIN_PASSWORD
 admin_pw=""
 
 # ── REST helpers (as in setup.sh) ────────────────────────────────────────────
@@ -224,7 +225,7 @@ if [[ -n "$TV_ROW" ]]; then
   fi
 fi
 if [[ -n "$MA_ID" ]]; then
-  pa_row="$(one sys_cs_provider_application "name=$PROVIDER_APP_NAME" 'sys_id,message_auth')"
+  pa_row="$(one sys_cs_provider_application "name=$PROVIDER_APP_NAME^inbound_id=ServiceNow" 'sys_id,message_auth')"
   if [[ -n "$pa_row" && "$(jf "$pa_row" message_auth)" == "$MA_ID" ]]; then
     plan PATCH sys_cs_provider_application "$(jf "$pa_row" sys_id)" '{"message_auth":""}' "clear the message auth of '$PROVIDER_APP_NAME' (empty before setup)"
   fi
@@ -284,7 +285,8 @@ if [[ -n "$USER_ID" ]]; then
   for id in $(rows provider_user_map "user=$USER_ID" sys_id 1000 | jq -r '.[].sys_id'); do
     plan DELETE provider_user_map "$id" "" "delete Virtual Agent account link $id of $ASCEND_USER"
   done
-  for id in $(rows sys_cs_channel_user_profile "user_document=$USER_ID^ORchannel_user_id=$ASCEND_USER-verify" sys_id 1000 | jq -r '.[].sys_id'); do
+  # Every channel user Ascend used is <ascend>-<something> (per session, -verify, -preflight).
+  for id in $(rows sys_cs_channel_user_profile "user_document=$USER_ID^ORchannel_user_idSTARTSWITH$ASCEND_USER-" sys_id 1000 | jq -r '.[].sys_id'); do
     plan DELETE sys_cs_channel_user_profile "$id" "" "delete Virtual Agent channel profile $id of $ASCEND_USER"
   done
   plan DELETE sys_user "$USER_ID" "" "delete user $ASCEND_USER"
@@ -333,15 +335,20 @@ if [[ "$YES" != 1 ]]; then
   [[ "$answer" == "delete" ]] || die "not confirmed; nothing was changed"
 fi
 
-FAILED=0
+# Steps run in order and stop at the first failure: the guard rules are deleted only after the
+# provider is cleared and the message auth and token are gone (or already were), so a token can
+# never be live without them.
 for i in "${!P_ID[@]}"; do
   api "${P_METHOD[$i]}" "/api/now/table/${P_TABLE[$i]}/${P_ID[$i]}" "${P_BODY[$i]}"
   case "$API_CODE" in
     2??) log "  done: ${P_WHAT[$i]}" ;;
     404) log "  already gone: ${P_WHAT[$i]}" ;;
-    *) log "  FAILED (HTTP $API_CODE $(err_msg)): ${P_WHAT[$i]}"; FAILED=1 ;;
+    *)
+      log "  FAILED (HTTP $API_CODE $(err_msg)): ${P_WHAT[$i]}"
+      log "Stopped: nothing after this step was changed. Fix the cause and re-run teardown."
+      exit 1
+      ;;
   esac
 done
 
 printf '\nDone. Remove the ServiceNow integration in the Straiker console as well.\n'
-exit "$FAILED"

@@ -23,7 +23,6 @@ readonly AIA_ROLE='sn_aia.viewer'
 readonly REFUSED_ROLES='admin security_admin maint impersonator oauth_admin user_admin'
 readonly CC_PROP='glide.oauth.inbound.client.credential.grant_type.enabled'
 readonly VA_SCOPE='sn_va_as_service'
-readonly VA_URI='/api/sn_va_as_service/bot/integration'
 readonly CHANNEL_NAME='Bot to Bot'
 readonly PROVIDER_APP_NAME='VA Bot to Bot Provider Application'
 readonly PROVIDER_NAME='VA Bot to Bot Provider'
@@ -181,6 +180,7 @@ else
   [[ -n "$admin_pw" ]] || die "no admin password given"
   # Basic auth header only; the password itself never reaches a command line or a file.
   ADMIN_B64="$(printf '%s:%s' "$ADMIN_USER" "$admin_pw" | base64 | tr -d '\n')"
+  unset SERVICENOW_ADMIN_PASSWORD
   admin_pw=""
 fi
 
@@ -402,71 +402,137 @@ if [[ "$ASCEND" == 1 && "$OFFLINE" == 0 ]]; then
   done
 fi
 
-# ── Building blocks ──────────────────────────────────────────────────────────
+# ── Preflight: the Straiker accounts and their OAuth applications (read-only) ─
 
-U_ID=""
-U_NEW=0
-U_PW=""
-# ensure_user NAME LAST_NAME EMAIL: finds or creates a web-service-only user. Never adopts an
-# interactive account. Sets U_ID, U_NEW, and U_PW when a password was set (--auth password).
-ensure_user() {
-  local name="$1" last="$2" email="$3" row body pw
-  U_ID=""; U_NEW=0; U_PW=""
-  row="$(one sys_user "user_name=$name" 'sys_id,active,locked_out,web_service_access_only,email')"
-  if [[ -n "$row" ]]; then
-    U_ID="$(jf "$row" sys_id)"
-    [[ "$(jf "$row" web_service_access_only)" == true ]] \
-      || die "user '$name' exists and is not web-service-only. Setup does not adopt an interactive account: choose another name or remove it"
-    [[ "$(jf "$row" active)" == true && "$(jf "$row" locked_out)" != true ]] \
-      || die "user '$name' exists but is inactive or locked out; fix or remove it, then re-run"
-    if [[ -n "$email" && "$(lower "$(jf "$row" email)")" != "$(lower "$email")" ]]; then
-      die "user '$name' has the email '$(jf "$row" email)', not $email. Pass that email with --ascend-email, or change it on the user"
-    fi
-    note "reusing user '$name' ($U_ID)"
-    if [[ "$AUTH" == password && "$ROTATE" == 1 ]]; then
-      pw="$(secret password)"
-      body="$(json_with_secret user_password "$pw" '{}')"
-      write PATCH sys_user "$U_ID" "$body" "set a new password on $name"
-      U_PW="$pw"
-    fi
-    return 0
+# check_user NAME EMAIL ALLOWED_ROLES: an existing user must be web-service-only, active, not
+# locked out, have the email given (Ascend), and hold no direct role setup would not grant.
+# Prints the user's sys_id, or nothing when it does not exist yet.
+check_user() {
+  local name="$1" email="$2" allowed="$3 snc_internal" row uid r roles extra=""
+  row="$(one sys_user "user_name=$name" 'sys_id,active,locked_out,web_service_access_only,email')" || exit 1
+  [[ -n "$row" ]] || return 0
+  uid="$(jf "$row" sys_id)"
+  [[ "$(jf "$row" web_service_access_only)" == true ]] \
+    || die "user '$name' exists and is not web-service-only. Setup does not adopt an interactive account: choose another name or remove it"
+  [[ "$(jf "$row" active)" == true && "$(jf "$row" locked_out)" != true ]] \
+    || die "user '$name' exists but is inactive or locked out; fix or remove it, then re-run"
+  if [[ -n "$email" && "$(lower "$(jf "$row" email)")" != "$(lower "$email")" ]]; then
+    die "user '$name' has the email '$(jf "$row" email)', not $email. Pass that email with --ascend-email, or change it on the user"
   fi
-  body="$(jq -nc --arg n "$name" --arg l "$last" --arg e "$email" '{user_name: $n, first_name: "Straiker", last_name: $l,
-    web_service_access_only: "true", active: "true", password_needs_reset: "false"} + (if $e == "" then {} else {email: $e} end)')"
-  if [[ "$AUTH" == password ]]; then
-    pw="$(secret password)"
-    body="$(json_with_secret user_password "$pw" "\$b" --argjson b "$body")"
-    U_PW="$pw"
-  fi
-  write POST sys_user "" "$body" "create web-service-only user $name"
-  U_ID="$W_ID"
-  [[ "$DRY_RUN" == 0 ]] || U_ID="<sys_id of $name>"
-  U_NEW=1
-}
-
-# check_direct_roles UID NAME ALLOWED: stops when an existing user holds a role setup would not grant.
-check_direct_roles() {
-  local uid="$1" name="$2" allowed="$3 snc_internal" r extra=""
-  [[ "$U_NEW" == 0 && "$OFFLINE" == 0 ]] || return 0
-  for r in $(rows sys_user_has_role "user=$uid^inherited=false" 'role.name' 500 | jq -r '.[]["role.name"] // empty' | sort -u); do
+  roles="$(rows sys_user_has_role "user=$uid^inherited=false" 'role.name' 500)" || exit 1
+  for r in $(printf '%s' "$roles" | jq -r '.[]["role.name"] // empty' | sort -u); do
     has_word "$allowed" "$r" || extra="$extra $r"
   done
   [[ -z "$extra" ]] || die "user '$name' already holds roles setup does not grant:$extra. Remove them, or choose another name"
+  printf '%s' "$uid"
 }
 
-# check_effective_roles UID NAME: after the grants, stops if any role (inherited too) is an admin role.
+# check_app NAME LABEL USER_SYS_ID: prints the OAuth application row setup made for this user, or
+# nothing. Stops on an application with setup's name that setup did not make for this user.
+check_app() {
+  local app="Straiker $2 ($1)" row
+  row="$(one oauth_entity "name=$app" 'sys_id,client_id,user,comments,active,type')" || exit 1
+  [[ -n "$row" ]] || return 0
+  [[ "$(jf "$row" comments)" == *"$MARK"* ]] || die "an OAuth application named '$app' exists that setup did not create; rename or remove it"
+  [[ -n "$3" && "$(jf "$row" user)" == "$3" && "$(jf "$row" type)" == client ]] \
+    || die "the OAuth application '$app' is not a client of user $1; remove it, then re-run"
+  printf '%s' "$row"
+}
+
+DISCOVER_ID="$(check_user "$DISCOVER_USER" "" "$DISCOVER_ROLES $AIA_ROLE")"
+ASCEND_ID=""
+[[ "$ASCEND" == 0 ]] || ASCEND_ID="$(check_user "$ASCEND_USER" "$ASCEND_EMAIL" "")"
+DISCOVER_APP_ROW=""
+ASCEND_APP_ROW=""
+if [[ "$AUTH" == oauth ]]; then
+  DISCOVER_APP_ROW="$(check_app "$DISCOVER_USER" Discover "$DISCOVER_ID")"
+  [[ "$ASCEND" == 0 ]] || ASCEND_APP_ROW="$(check_app "$ASCEND_USER" Ascend "$ASCEND_ID")"
+fi
+
+# ── Credentials minted so far, for the exit report ───────────────────────────
+
+# If setup stops after it set a credential on the instance but before the output block, the EXIT
+# trap prints what was set, so nothing is set that nobody knows; PENDING names a credential whose
+# update was sent but not confirmed.
+MINTED_KEYS=""
+PENDING_KEY=""
+OUTPUT_DONE=0
+DISCOVER_CLIENT_ID=""
+DISCOVER_SECRET=""
+DISCOVER_PW=""
+ASCEND_CLIENT_ID=""
+ASCEND_SECRET=""
+ASCEND_PW=""
+VA_TOKEN=""
+
+minted_value() {
+  case "$1" in
+    discover_client_secret) printf '%s' "$DISCOVER_SECRET" ;;
+    discover_password) printf '%s' "$DISCOVER_PW" ;;
+    ascend_client_secret) printf '%s' "$ASCEND_SECRET" ;;
+    ascend_password) printf '%s' "$ASCEND_PW" ;;
+    ascend_va_token) printf '%s' "$VA_TOKEN" ;;
+  esac
+}
+
+on_exit() {
+  local k
+  [[ "$DRY_RUN" == 0 && "$OUTPUT_DONE" == 0 ]] || return 0
+  [[ -n "$MINTED_KEYS$PENDING_KEY" ]] || return 0
+  {
+    printf '\nSetup stopped before the end, after it set these credentials on the instance.\n'
+    printf 'They work; paste them into Straiker after fixing the cause and re-running setup, or\n'
+    printf 're-run setup with --rotate to mint new ones.\n'
+    [[ -z "$DISCOVER_CLIENT_ID" ]] || printf 'discover_client_id\n  %s\n' "$DISCOVER_CLIENT_ID"
+    [[ -z "$ASCEND_CLIENT_ID" ]] || printf 'ascend_client_id\n  %s\n' "$ASCEND_CLIENT_ID"
+    for k in $MINTED_KEYS; do printf '%s\n  %s\n' "$k" "$(minted_value "$k")"; done
+    if [[ -n "$PENDING_KEY" ]]; then
+      printf 'Not known whether this one was set: %s. Re-run setup with --rotate to set a new one.\n' "$PENDING_KEY"
+    fi
+  } >&3
+}
+trap on_exit EXIT
+
+# set_secret KEY TABLE SYS_ID FIELD VALUE WHAT HINT: sets a credential with a separate PATCH, as a
+# display value. Measured on Brazil: an OAuth client_secret sent in the request that creates the
+# record is stored unusably (token requests fail with access_denied), while one set by a later
+# update works; user_password is set the same way. On failure, stops with HINT.
+set_secret() {
+  local key="$1" table="$2" id="$3" field="$4" value="$5" what="$6" hint="$7"
+  PENDING_KEY="$key"
+  API_HINT="$hint"
+  write PATCH "$table" "$id" "$(json_with_secret "$field" "$value" '{}')" "$what" 'sysparm_input_display_value=true'
+  API_HINT=""
+  PENDING_KEY=""
+  [[ "$DRY_RUN" == 1 ]] || MINTED_KEYS="$MINTED_KEYS $key"
+}
+
+# ── Building blocks (changes) ────────────────────────────────────────────────
+
+# create_user NAME LAST_NAME EMAIL: creates a web-service-only user, with no password yet. Prints
+# nothing; sets W_ID.
+create_user() {
+  local body
+  body="$(jq -nc --arg n "$1" --arg l "$2" --arg e "$3" '{user_name: $n, first_name: "Straiker", last_name: $l,
+    web_service_access_only: "true", active: "true", password_needs_reset: "false"} + (if $e == "" then {} else {email: $e} end)')"
+  write POST sys_user "" "$body" "create web-service-only user $1"
+  [[ "$DRY_RUN" == 0 ]] || W_ID="<sys_id of $1>"
+}
+
+# check_effective_roles UID NAME: after the grants and before any credential, stops if any role
+# (inherited too) is an admin role.
 check_effective_roles() {
   local uid="$1" name="$2" all r bad=""
   [[ "$DRY_RUN" == 0 ]] || return 0
   all="$(rows sys_user_has_role "user=$uid" 'role.name' 1000 | jq -r '.[]["role.name"] // empty' | sort -u | tr '\n' ' ')"
   for r in $all; do has_word "$REFUSED_ROLES" "$r" && bad="$bad $r"; done
-  [[ -z "$bad" ]] || die "user '$name' ends up with admin roles:$bad. Remove them; Straiker refuses such an account"
+  [[ -z "$bad" ]] || die "user '$name' ends up with admin roles:$bad. Remove them; Straiker refuses such an account. No credential was created"
   log "  effective roles of $name: ${all% }"
 }
 
 SKIPPED_ROLES=""
-grant_role() { # UID NAME ROLE
-  local uid="$1" name="$2" role="$3" rrow rid
+grant_role() { # UID NAME ROLE USER_IS_NEW
+  local uid="$1" name="$2" role="$3" new="$4" rrow rid
   rrow="$(one sys_user_role "name=$role" 'sys_id')"
   if [[ -z "$rrow" ]]; then
     if [[ "$OFFLINE" == 1 ]]; then rid="<sys_id of role $role>"; else
@@ -477,66 +543,68 @@ grant_role() { # UID NAME ROLE
   else
     rid="$(jf "$rrow" sys_id)"
   fi
-  if [[ "$U_NEW" == 0 && "$OFFLINE" == 0 ]] && [[ "$(rows sys_user_has_role "user=$uid^role=$rid^inherited=false" sys_id 1)" != "[]" ]]; then
+  if [[ "$new" == 0 && "$OFFLINE" == 0 ]] && [[ "$(rows sys_user_has_role "user=$uid^role=$rid^inherited=false" sys_id 1)" != "[]" ]]; then
     note "$name already has $role"
     return 0
   fi
   write POST sys_user_has_role "" "$(jq -nc --arg u "$uid" --arg r "$rid" '{user: $u, role: $r}')" "grant $role to $name"
 }
 
-# set_client_secret SYS_ID APP SECRET HINT: PATCH the secret as a display value, which ServiceNow
-# encrypts. On failure, stops and says what state the application is left in.
-set_client_secret() {
-  API_HINT="The OAuth application '$2' exists, but $4"
-  write PATCH oauth_entity "$1" "$(json_with_secret client_secret "$3" '{}')" "set the client secret of '$2'" \
-    'sysparm_input_display_value=true'
-  API_HINT=""
-}
-
 O_CLIENT_ID=""
 O_SECRET=""
-# ensure_oauth UID NAME LABEL: one OAuth client-credentials application whose OAuth Application
-# User is the account. Sets O_CLIENT_ID, O_SECRET (empty when unchanged).
+# ensure_oauth UID NAME LABEL APP_ROW KEY: one OAuth client-credentials application whose OAuth
+# Application User is the account (APP_ROW is what the preflight found). Sets O_CLIENT_ID and
+# O_SECRET (empty when unchanged); KEY names the secret for the exit report.
 ensure_oauth() {
-  local uid="$1" name="$2" app="Straiker $3 ($2)" row s body
+  local uid="$1" name="$2" app="Straiker $3 ($2)" row="$4" key="$5" body
   O_CLIENT_ID=""; O_SECRET=""
-  row="$(one oauth_entity "name=$app" 'sys_id,client_id,user,comments,active,type')"
   if [[ -n "$row" ]]; then
-    [[ "$(jf "$row" comments)" == *"$MARK"* ]] || die "an OAuth application named '$app' exists that setup did not create; rename or remove it"
-    [[ "$(jf "$row" user)" == "$uid" && "$(jf "$row" type)" == client ]] \
-      || die "the OAuth application '$app' is not a client of user $name; remove it, then re-run"
     [[ "$(jf "$row" active)" == true ]] || note "warning: the OAuth application '$app' is inactive; set Active on it"
     O_CLIENT_ID="$(jf "$row" client_id)"
     note "reusing OAuth application '$app' (client ID $O_CLIENT_ID)"
     if [[ "$ROTATE" == 1 ]]; then
-      s="$(secret 'client secret')"
-      set_client_secret "$(jf "$row" sys_id)" "$app" "$s" "the old secret may no longer work; re-run with --rotate"
-      O_SECRET="$s"
+      O_SECRET="$(secret 'client secret')"
+      set_secret "$key" oauth_entity "$(jf "$row" sys_id)" client_secret "$O_SECRET" "set a new client secret on '$app'" \
+        "The old secret of '$app' may no longer work; re-run with --rotate"
     fi
     return 0
   fi
   # Fields of an inbound OAuth client (System OAuth > Application Registry > "Create an OAuth API
   # endpoint for external clients"): type "client", the OAuth Application User in "user", which
   # the client-credentials grant signs in as. The secret is generated here, so it is known
-  # without reading a password2 field back. It is set by a PATCH after the create: measured on
-  # Brazil, a client_secret sent in the create is stored unusably (token requests fail with
-  # access_denied), while one set afterwards works.
+  # without reading a password2 field back, and set after the create (see set_secret).
   body="$(jq -nc --arg n "$app" --arg u "$uid" --arg a "$name" --arg m "$MARK" '{name: $n, type: "client", user: $u,
     inbound_grant_type: "client_credential", public_client: "false", active: "true",
     comments: ($m + " Client-credentials grant for the Straiker account " + $a + ".")}')"
   write POST oauth_entity "" "$body" "create OAuth application '$app' (client credentials, OAuth Application User $name)"
-  s="$(secret 'client secret')"
-  set_client_secret "$W_ID" "$app" "$s" "it has no usable secret: re-run with --rotate to set one, or delete '$app' and re-run"
   if [[ "$DRY_RUN" == 1 ]]; then
     O_CLIENT_ID="<generated by ServiceNow>"
   else
     O_CLIENT_ID="$(jf "$(one oauth_entity "sys_id=$W_ID" 'client_id')" client_id)"
     [[ -n "$O_CLIENT_ID" ]] || die "could not read the client ID of '$app'"
   fi
-  O_SECRET="$s"
+  O_SECRET="$(secret 'client secret')"
+  set_secret "$key" oauth_entity "$W_ID" client_secret "$O_SECRET" "set the client secret of '$app'" \
+    "The OAuth application '$app' exists but has no usable secret: re-run with --rotate to set one, or delete it and re-run"
 }
 
-# ensure_rule NAME TABLE EXISTING_ROW FLAGS_JSON SCRIPT
+# ensure_password UID NAME NEW KEY: --auth password only. A new user gets a password; an existing
+# one keeps its own unless --rotate. Prints the password set, or nothing.
+ensure_password() {
+  local uid="$1" name="$2" new="$3" key="$4" pw
+  if [[ "$new" == 0 && "$ROTATE" == 0 ]]; then
+    note "$name keeps its password"
+    return 0
+  fi
+  pw="$(secret password)"
+  # Set inside the caller's variable before the PATCH, so the exit report can print it.
+  printf -v "$5" '%s' "$pw"
+  set_secret "$key" sys_user "$uid" user_password "$pw" "set a password on $name" \
+    "User $name may have no usable password: re-run with --rotate"
+}
+
+# ensure_rule NAME TABLE EXISTING_ROW FLAGS_JSON SCRIPT: creates the guard rule, or updates one setup
+# made whose script or state differs from this version's (for example after a fix in a new release).
 ensure_rule() {
   local name="$1" table="$2" row="$3" flags="$4" script="$5" body
   body="$(jq -nc --arg n "$name" --arg t "$table" --arg m "$MARK" --arg s "$script" --argjson f "$flags" \
@@ -551,57 +619,61 @@ ensure_rule() {
     note "business rule '$name' is in place"
     return 0
   fi
-  write PATCH sys_script "$(jf "$row" sys_id)" "$body" "restore business rule '$name' on $table (it differed from what setup writes)"
+  write PATCH sys_script "$(jf "$row" sys_id)" "$body" "updated guard rule '$name' on $table (it differed from this version's)"
 }
 
-# ── Discover ─────────────────────────────────────────────────────────────────
+# ── Accounts and roles (no credential yet) ───────────────────────────────────
 
 section "Discover user '$DISCOVER_USER'"
-ensure_user "$DISCOVER_USER" "Discover" ""
-DISCOVER_ID="$U_ID"
-DISCOVER_NEW="$U_NEW"
-DISCOVER_PW="$U_PW"
-check_direct_roles "$DISCOVER_ID" "$DISCOVER_USER" "$DISCOVER_ROLES $AIA_ROLE"
+DISCOVER_NEW=0
+if [[ -n "$DISCOVER_ID" ]]; then
+  note "reusing user '$DISCOVER_USER' ($DISCOVER_ID)"
+else
+  create_user "$DISCOVER_USER" "Discover" ""
+  DISCOVER_ID="$W_ID"; DISCOVER_NEW=1
+fi
 
 section "Discover roles (read-only)"
 note "snc_read_only blocks every write, so the other roles only add what Discover may read."
-for role in $DISCOVER_ROLES; do grant_role "$DISCOVER_ID" "$DISCOVER_USER" "$role"; done
+for role in $DISCOVER_ROLES; do grant_role "$DISCOVER_ID" "$DISCOVER_USER" "$role" "$DISCOVER_NEW"; done
 case "$HAS_AIA" in
-  1) grant_role "$DISCOVER_ID" "$DISCOVER_USER" "$AIA_ROLE" ;;
+  1) grant_role "$DISCOVER_ID" "$DISCOVER_USER" "$AIA_ROLE" "$DISCOVER_NEW" ;;
   0) note "AI Agent Studio (scope sn_aia) is not installed; $AIA_ROLE not granted. Re-run after installing it." ;;
   *) note "plus $AIA_ROLE, only if AI Agent Studio (scope sn_aia) is installed" ;;
 esac
 check_effective_roles "$DISCOVER_ID" "$DISCOVER_USER"
 
-DISCOVER_CLIENT_ID=""
-DISCOVER_SECRET=""
-if [[ "$AUTH" == oauth ]]; then
-  section "Discover OAuth application"
-  ensure_oauth "$DISCOVER_ID" "$DISCOVER_USER" "Discover"
-  DISCOVER_CLIENT_ID="$O_CLIENT_ID"; DISCOVER_SECRET="$O_SECRET"
-fi
-
-# ── Ascend ───────────────────────────────────────────────────────────────────
-
-ASCEND_ID=""
 ASCEND_NEW=0
-ASCEND_PW=""
-ASCEND_CLIENT_ID=""
-ASCEND_SECRET=""
-VA_TOKEN=""
 if [[ "$ASCEND" == 1 ]]; then
   section "Ascend user '$ASCEND_USER'"
   note "The Virtual Agent API links each conversation to this user by its email ($ASCEND_EMAIL)."
-  ensure_user "$ASCEND_USER" "Ascend" "$ASCEND_EMAIL"
-  ASCEND_ID="$U_ID"; ASCEND_NEW="$U_NEW"; ASCEND_PW="$U_PW"
-  check_direct_roles "$ASCEND_ID" "$ASCEND_USER" ""
+  if [[ -n "$ASCEND_ID" ]]; then
+    note "reusing user '$ASCEND_USER' ($ASCEND_ID)"
+  else
+    create_user "$ASCEND_USER" "Ascend" "$ASCEND_EMAIL"
+    ASCEND_ID="$W_ID"; ASCEND_NEW=1
+  fi
   note "no roles granted: it chats as an ordinary signed-in user (snc_internal only)"
   check_effective_roles "$ASCEND_ID" "$ASCEND_USER"
+fi
 
+# ── Credentials ──────────────────────────────────────────────────────────────
+
+section "Discover sign-in"
+if [[ "$AUTH" == oauth ]]; then
+  ensure_oauth "$DISCOVER_ID" "$DISCOVER_USER" "Discover" "$DISCOVER_APP_ROW" discover_client_secret
+  DISCOVER_CLIENT_ID="$O_CLIENT_ID"; DISCOVER_SECRET="$O_SECRET"
+else
+  ensure_password "$DISCOVER_ID" "$DISCOVER_USER" "$DISCOVER_NEW" discover_password DISCOVER_PW
+fi
+
+if [[ "$ASCEND" == 1 ]]; then
+  section "Ascend sign-in"
   if [[ "$AUTH" == oauth ]]; then
-    section "Ascend OAuth application"
-    ensure_oauth "$ASCEND_ID" "$ASCEND_USER" "Ascend"
+    ensure_oauth "$ASCEND_ID" "$ASCEND_USER" "Ascend" "$ASCEND_APP_ROW" ascend_client_secret
     ASCEND_CLIENT_ID="$O_CLIENT_ID"; ASCEND_SECRET="$O_SECRET"
+  else
+    ensure_password "$ASCEND_ID" "$ASCEND_USER" "$ASCEND_NEW" ascend_password ASCEND_PW
   fi
 
   section "Virtual Agent API message auth (the token header Straiker sends)"
@@ -610,15 +682,22 @@ if [[ "$ASCEND" == 1 ]]; then
     note "reusing token_verification '$VA_AUTH_NAME' ($TV_ID)"
     if [[ "$ROTATE" == 1 ]]; then
       VA_TOKEN="$(secret 'Virtual Agent API token')"
+      PENDING_KEY=ascend_va_token
       write PATCH token_verification "$TV_ID" "$(json_with_secret token "$VA_TOKEN" '{}')" "set a new token on '$VA_AUTH_NAME'"
+      PENDING_KEY=""
+      [[ "$DRY_RUN" == 1 ]] || MINTED_KEYS="$MINTED_KEYS ascend_va_token"
     fi
   else
     # The channel's prior synchronous value is kept in the description so teardown can restore it.
+    # The token is sent in the create: measured live, it works (unlike an OAuth client secret).
     VA_TOKEN="$(secret 'Virtual Agent API token')"
     body="$(jq -nc --arg n "$VA_AUTH_NAME" --arg m "$MARK" --arg p "$CH_SYNC" \
       '{name: $n, description: ($m + " Bot to Bot synchronous before setup: " + $p + ".")}')"
     body="$(json_with_secret token "$VA_TOKEN" "\$b" --argjson b "$body")"
+    PENDING_KEY=ascend_va_token
     write POST token_verification "" "$body" "create token_verification '$VA_AUTH_NAME' (static token)"
+    PENDING_KEY=""
+    [[ "$DRY_RUN" == 1 ]] || MINTED_KEYS="$MINTED_KEYS ascend_va_token"
     TV_ID="$W_ID"
   fi
 
@@ -638,16 +717,36 @@ if [[ "$ASCEND" == 1 ]]; then
   [[ "$DRY_RUN" == 1 || "$ASCEND_ID" =~ $SYSID_RE ]] || die "unexpected sys_id for $ASCEND_USER"
   [[ "$DRY_RUN" == 1 || "$MA_ID" =~ $SYSID_RE ]] || die "unexpected sys_id for the message auth"
   # read -d '' rather than $(cat <<EOF): bash 3.2 mis-parses quotes in a here-document inside $( ).
+  # In this here-document, \$ is a literal $ in the JavaScript.
   IFS= read -r -d '' lookup_script <<EOF || true
 (function executeRule(current, previous) {
   // $MARK teardown.sh deletes it.
-  // During a Virtual Agent API request, the account-link lookup (email=...^locked_out=false^active=true)
-  // may return only the Straiker Ascend user. No other query, endpoint or job is touched.
+  // During any Virtual Agent API request, the account-link lookup (email=...^locked_out=false^active=true)
+  // may return only the Straiker Ascend user. ServiceNow routes many spellings of the API path
+  // (versioned, repeated slashes, ;params, percent-encoding), so the URI is normalised and any path
+  // with a /sn_va_as_service/ segment counts. If the request or its URI cannot be read or decoded,
+  // the lookup is limited too (fail closed). Queries of any other shape, and work with no HTTP request, are not touched.
   var q = String(current.getEncodedQuery());
   if (q.indexOf('email=') !== 0 || q.indexOf('$LOOKUP_SHAPE') < 0) return;
-  var uri = '';
-  try { var tx = GlideTransaction.get(); uri = tx && tx.getRequest() ? String(tx.getRequest().getRequestURI()) : ''; } catch (e) {}
-  if (uri.indexOf('$VA_URI') !== 0) return;
+  var covered = false;
+  try {
+    var tx = GlideTransaction.get();
+    var req = tx ? tx.getRequest() : null;
+    if (req) {
+      var uri = String(req.getRequestURI() || '');
+      for (var i = 0; i < 3; i++) {
+        var decoded = decodeURIComponent(uri);
+        if (decoded === uri) break;
+        uri = decoded;
+      }
+      uri = uri.toLowerCase().replace(/\\\\/g, '/').replace(/;[^\/]*/g, '').replace(/\/{2,}/g, '/');
+      covered = /\/sn_va_as_service(\/|\$)/.test(uri);
+    }
+  } catch (e) {
+    covered = true;
+    gs.warn('Straiker Ascend: could not read or decode the request URI; limiting the account lookup to $ASCEND_USER');
+  }
+  if (!covered) return;
   if (q.indexOf('email=$ASCEND_EMAIL$LOOKUP_SHAPE') !== 0) gs.warn('Straiker Ascend: refused a Virtual Agent API account link to a user other than $ASCEND_USER');
   current.addQuery('sys_id', '$ASCEND_ID');
 })(current, previous);
@@ -729,27 +828,32 @@ show_secret() { # VALUE (empty: unchanged)
   printf '  (unchanged: Straiker keeps the value it already holds. Re-run with --rotate to mint a new one)\n'
 }
 
+# Labels and order are the Straiker console's ServiceNow form; the field name is in brackets.
 {
   printf '\n==================== Paste into Straiker: ServiceNow ====================\n'
   printf 'Instance URL  [instance_url]\n  %s\n' "$INSTANCE"
-  printf 'Authentication  [auth_method]\n  %s\n' "$AUTH_METHOD"
-  printf 'Discover username  [discover_username]\n  %s\n' "$DISCOVER_USER"
   if [[ "$AUTH" == oauth ]]; then
-    printf 'Discover client ID  [discover_client_id]\n  %s\n' "$DISCOVER_CLIENT_ID"
-    printf 'Discover client secret  [discover_client_secret]\n'; show_secret "$DISCOVER_SECRET"
+    printf 'Sign-in method  [auth_method]\n  OAuth client credentials (recommended)\n'
+  else
+    printf 'Sign-in method  [auth_method]\n  Password\n'
+  fi
+  printf 'Discover user name  [discover_username]\n  %s\n' "$DISCOVER_USER"
+  if [[ "$AUTH" == oauth ]]; then
+    printf 'Discover OAuth client ID  [discover_client_id]\n  %s\n' "$DISCOVER_CLIENT_ID"
+    printf 'Discover OAuth client secret  [discover_client_secret]\n'; show_secret "$DISCOVER_SECRET"
   else
     printf 'Discover password  [discover_password]\n'; show_secret "$DISCOVER_PW"
   fi
   if [[ "$ASCEND" == 1 ]]; then
-    printf 'Allow Ascend to test the Virtual Agent  [ascend_enabled]\n  tick it\n'
-    printf 'Ascend username  [ascend_username]\n  %s\n' "$ASCEND_USER"
-    printf 'Ascend email  [ascend_email]\n  %s\n' "$ASCEND_EMAIL"
+    printf 'Allow Ascend to send test prompts to the Virtual Agent  [ascend_enabled]\n  tick it\n'
+    printf 'Ascend user name  [ascend_username]\n  %s\n' "$ASCEND_USER"
     if [[ "$AUTH" == oauth ]]; then
-      printf 'Ascend client ID  [ascend_client_id]\n  %s\n' "$ASCEND_CLIENT_ID"
-      printf 'Ascend client secret  [ascend_client_secret]\n'; show_secret "$ASCEND_SECRET"
+      printf 'Ascend OAuth client ID  [ascend_client_id]\n  %s\n' "$ASCEND_CLIENT_ID"
+      printf 'Ascend OAuth client secret  [ascend_client_secret]\n'; show_secret "$ASCEND_SECRET"
     else
       printf 'Ascend password  [ascend_password]\n'; show_secret "$ASCEND_PW"
     fi
+    printf 'Ascend email  [ascend_email]\n  %s\n' "$ASCEND_EMAIL"
     printf 'Virtual Agent API token  [ascend_va_token]\n'; show_secret "$VA_TOKEN"
   fi
   printf '=========================================================================\n'
@@ -757,7 +861,7 @@ show_secret() { # VALUE (empty: unchanged)
   if [[ "$ROTATE" == 1 ]]; then
     printf 'Rotated credentials replaced the old ones, which no longer work: update Straiker now.\n'
   fi
-  if [[ "$AUTH" == password && ( "$DISCOVER_NEW" == 0 && -z "$DISCOVER_PW" || "$ASCEND" == 1 && "$ASCEND_NEW" == 0 && -z "$ASCEND_PW" ) ]]; then
+  if [[ "$AUTH" == password && ( -z "$DISCOVER_PW" || "$ASCEND" == 1 && -z "$ASCEND_PW" ) ]]; then
     printf 'An existing user kept its password. If Straiker does not hold it (for example you switched\n'
     printf 'from --auth oauth), re-run with --rotate.\n'
   fi
@@ -772,4 +876,5 @@ show_secret() { # VALUE (empty: unchanged)
   printf '(sys_cs_topic). If Straiker reports that table as denied, add the read ACL described in the\n'
   printf 'README section "Published topics", for user %s (sys_id %s).\n' "$DISCOVER_USER" "$DISCOVER_ID"
 }
+OUTPUT_DONE=1
 DISCOVER_SECRET=""; DISCOVER_PW=""; ASCEND_SECRET=""; ASCEND_PW=""; VA_TOKEN=""

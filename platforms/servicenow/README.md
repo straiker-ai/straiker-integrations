@@ -30,7 +30,7 @@ Names in angle brackets are your arguments. `<discover>` is `straiker_discover` 
 
 | Item | Where | Why |
 | --- | --- | --- |
-| User `<discover>`: first name `Straiker`, last name `Discover`, **Web service access only**, active, no password reset. A random password only with `--auth password`. | `sys_user` | The identity Straiker reads as. Web-service-only means it cannot sign in to the UI. |
+| User `<discover>`: first name `Straiker`, last name `Discover`, **Web service access only**, active, no password reset. A random password only with `--auth password`, set by a separate update after the user is created (as for OAuth client secrets, below). | `sys_user` | The identity Straiker reads as. Web-service-only means it cannot sign in to the UI. |
 | Role `snc_read_only` | `sys_user_has_role` | Makes the user read-only: ServiceNow refuses its inserts, updates and deletes whatever its other roles allow. ServiceNow documents a few exempt tables, such as `sys_user_preference` and `syslog`. |
 | Role `one_extend_viewer` | `sys_user_has_role` | Reads the Now Assist capability definitions (`sys_one_extend_capability`). |
 | Role `sn_nowassist_admin.user` | `sys_user_has_role` | Reads the Now Assist skill configuration (`sn_nowassist_skill_config`) in AI Admin Hub. |
@@ -92,15 +92,22 @@ record alone did not stop it. With the rules (measured), such a request runs as 
 no link or interaction for the other user, and logs a warning; requests with the Ascend email run
 as `<ascend>`.
 
-- **VA API user lookup** acts only during a Virtual Agent API request
-  (`/api/sn_va_as_service/bot/integration`) and only on the auto-link lookup query
-  (`email=…^locked_out=false^active=true`). It limits the result to the Ascend user's `sys_id`. No
-  other query, endpoint or scheduled job is touched.
+- **VA API user lookup** acts only on the auto-link lookup query
+  (`email=…^locked_out=false^active=true`), and only during a Virtual Agent API request. It limits
+  the result to the Ascend user's `sys_id`. ServiceNow routes many spellings of the API's path to
+  it (measured: `/api/sn_va_as_service/v1/bot/integration`, `//api/…`, `/api;x=1/…`,
+  `/api/sn_va%5Fas_service/…`), so the rule decodes the request URI, lowercases it, drops
+  `;parameters` and repeated slashes, and treats any path with a `/sn_va_as_service/` segment as a
+  Virtual Agent API request. If the request URI cannot be read or decoded, it limits the lookup
+  anyway (fails closed) and logs a warning. Queries of any other shape, and work that runs without
+  an HTTP request (such as scheduled jobs), are not touched.
 - **VA API account links** aborts any `provider_user_map` insert or update made with Straiker's
   message auth that points at a user other than `<ascend>`.
 
 Setup refuses to reuse a token, message auth or business rule with these names that it did not
-create (it marks its records in their description). It restores a rule that was edited.
+create (it marks its records in their description). A re-run updates a guard rule setup made whose
+script differs from the current release's (the output says `updated guard rule`), so re-running a
+newer release brings in its fixes; it also undoes local edits to the rules.
 
 **OAuth** (only with `--auth oauth`, the default)
 
@@ -118,12 +125,15 @@ The field names (`type`, `user`, `inbound_grant_type`, `client_secret`) were rea
 `oauth_entity` dictionary of a Brazil instance. Setup creates the application first and then sets
 `client_secret` with a separate update (`PATCH ...?sysparm_input_display_value=true`): measured on
 Brazil, a secret sent in the create request is not stored usably, and token requests fail with
-`access_denied`. Tokens are ServiceNow's default opaque tokens; no auth scope is needed. To narrow what a token may call, you can add a
-REST API Auth Scope to each application (for Discover, `GET` on `/api/now/table`).
+`access_denied`. Passwords (`--auth password`) are set the same way, by an update after the create.
+Tokens are ServiceNow's default opaque tokens; no auth scope is needed. To narrow what a token may
+call, you can add a REST API Auth Scope to each application (for Discover, `GET` on `/api/now/table`).
 
-The scripts never grant an admin role, never change ACLs, never create a password for the admin,
-and never read or change your users other than the ones they create. Setup never adopts an
-existing user that is not web-service-only.
+The scripts never grant an admin role, never change ACLs, and never change a user other than the
+ones they create. They do read other users in two places: setup looks users up by email to check
+that the Ascend email is unique, and checks the admin's roles. The Ascend lookup guard rule narrows
+one query on `sys_user` (the Virtual Agent API's auto-link lookup, above) and no other. Setup never
+adopts an existing user that is not web-service-only.
 
 ### Before you run it
 
@@ -199,8 +209,15 @@ unset SERVICENOW_ADMIN_PASSWORD
 
 The script is idempotent. A re-run finds every record by name, reuses it, grants only missing roles,
 and changes nothing else. A user, OAuth application or token that already exists **keeps its
-credential**, and the output says `unchanged`: Straiker keeps the value it holds. All checks run
-before the first change, so a refusal leaves the instance as it was.
+credential**, and the output says `unchanged`: Straiker keeps the value it holds.
+
+Every check that can refuse runs before the first change, so such a refusal leaves the instance as
+it was: the admin's role, the Virtual Agent API records, the existing Straiker users (web-service
+only, active, email, direct roles) and their OAuth applications. One check runs later: after the
+role grants, setup checks each user's effective (inherited) roles and stops on an admin role, before
+it creates any credential. If setup stops after it has set a credential, it prints the credentials
+it set (or names the one whose update it could not confirm) so you can paste them or re-mint them
+with `--rotate`.
 
 Credentials are printed once, to stdout only. Do not redirect them to a file or paste them into
 tickets or chat.
@@ -220,12 +237,16 @@ On a ServiceNow Brazil (patch 2m) developer instance with Virtual Agent API 4.4.
   `{"status":"success"}`, and a wrong Virtual Agent API token returned 401.
 - The guard rules' effect (a request with another user's email runs as `guest`) was measured with
   the prototype that these records come from.
+- A negative check of the URI handling: with the Virtual Agent API token, a `SET_USER_TIMEZONE`
+  request carrying another active user's email, sent on a variant spelling of the API path, links
+  nobody.
 
 ### Not yet verified live
 
 - `teardown.sh` against a live instance, including the restore of the provider application and
   channel. It has been run against a local stub of the Table API.
-- `--auth password` with these scripts (the prototype measured password sign-in), and `--rotate`.
+- `--auth password` with these scripts, including setting the password by an update after the
+  create (the prototype measured password sign-in), and `--rotate`.
 - Whether the system property is still required on recent releases: the run above set it.
 - `sn_aia.viewer` and the AI Agent Studio reads: the instance has no AI Agent Studio.
 
@@ -238,19 +259,19 @@ the text in brackets on each label is the field name.
 
 | Console field | Value |
 | --- | --- |
-| Instance URL `instance_url` | `https://<instance>.service-now.com`, as printed |
-| Authentication `auth_method` | `oauth_client_credentials` (OAuth, recommended) or `password` |
-| Discover username `discover_username` | `<discover>` |
-| Discover client ID `discover_client_id` | OAuth only: the Discover application's client ID |
-| Discover client secret `discover_client_secret` | OAuth only |
-| Discover password `discover_password` | Password only |
-| Allow Ascend `ascend_enabled` | Tick it only if you ran with `--ascend` |
-| Ascend username `ascend_username` | `<ascend>` |
-| Ascend email `ascend_email` | `<ascend email>` |
-| Ascend client ID `ascend_client_id` | OAuth only |
-| Ascend client secret `ascend_client_secret` | OAuth only |
-| Ascend password `ascend_password` | Password only |
-| Virtual Agent API token `ascend_va_token` | The token |
+| Instance URL `[instance_url]` | `https://<instance>.service-now.com`, as printed |
+| Sign-in method `[auth_method]` | **OAuth client credentials (recommended)**, or **Password** if you ran with `--auth password` |
+| Discover user name `[discover_username]` | `<discover>` |
+| Discover OAuth client ID `[discover_client_id]` | OAuth only: the Discover application's client ID |
+| Discover OAuth client secret `[discover_client_secret]` | OAuth only |
+| Discover password `[discover_password]` | Password only |
+| Allow Ascend to send test prompts to the Virtual Agent `[ascend_enabled]` | Tick it only if you ran with `--ascend` |
+| Ascend user name `[ascend_username]` | `<ascend>` |
+| Ascend OAuth client ID `[ascend_client_id]` | OAuth only |
+| Ascend OAuth client secret `[ascend_client_secret]` | OAuth only |
+| Ascend password `[ascend_password]` | Password only |
+| Ascend email `[ascend_email]` | `<ascend email>` |
+| Virtual Agent API token `[ascend_va_token]` | The token |
 
 Straiker then verifies the connection: it signs in as each user, reads one record from each
 Discover table (reporting each as ok, denied or unavailable), and, with Ascend, sends one
@@ -282,7 +303,11 @@ It lists what it found and asks you to type `delete` (or pass `--yes`). Then, in
    (`provider_user_map`) and channel profiles (`sys_cs_channel_user_profile`), and the Ascend user.
 6. Deletes the Discover OAuth application and the Discover user, which removes its role grants.
 
-It touches only records that carry setup's marker, and users that are web-service-only, named
+Steps run in this order and teardown stops at the first one that fails, saying that nothing after
+it was changed; fix the cause and re-run it. So the guard rules are only deleted once the provider
+is cleared and the message auth and token are gone. Channel profiles are those linked to the Ascend
+user or whose channel user ID starts with `<ascend>-` (each Ascend session, and the console's
+verify request, use such an ID). It touches only records that carry setup's marker, and users that are web-service-only, named
 `Straiker Discover` or `Straiker Ascend`, and hold no role setup does not grant. Anything else is
 listed as kept, with the reason. It keeps Virtual Agent conversations and interactions, and the
 instance property `glide.oauth.inbound.client.credential.grant_type.enabled`, because other OAuth
