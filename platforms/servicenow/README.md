@@ -119,7 +119,8 @@ newer release brings in its fixes; it also undoes local edits to the rules.
 | --- | --- | --- |
 | User `<monitor>`: first name `Straiker`, last name `Monitor`, **Web service access only**, active, no password reset. A random password only with `--auth password`. | `sys_user` | The identity Straiker reads conversations as. It never chats with the Virtual Agent. |
 | Role `snc_read_only` | `sys_user_has_role` | Makes the user read-only, as for Discover. |
-| Role `interaction_admin` (not with `--monitor-least-privilege`) | `sys_user_has_role` | Reads `sys_cs_conversation` and the text of `sys_cs_message`. See below. |
+| Role `interaction_admin` (not with `--monitor-least-privilege`) | `sys_user_has_role` | Reads `sys_cs_conversation` and `sys_cs_message`. See below. |
+| Role `straiker_monitor_reader`, only with `--monitor-least-privilege` and once a security administrator has created it | `sys_user_has_role` | Takes the place of `interaction_admin`, through read ACLs a security administrator adds. See [Least privilege](#least-privilege). |
 
 Defend reads, with `GET` only: `sys_cs_conversation` (state, times, channel, topic, the user who
 started it) and `sys_cs_message` (each message's direction, order, type and `payload`, the text).
@@ -127,38 +128,44 @@ It **cannot** change any record (snc_read_only), chat with the Virtual Agent, or
 It skips input the Virtual Agent marks sensitive (`is_sensitive`).
 
 **Why `interaction_admin`.** Measured on a Brazil developer instance: `sys_cs_conversation` grants
-table read to `interaction_admin`, and a field ACL on `sys_cs_message` (its script calls
-`canReadMessage`) shows a message's fields only to its creator, the conversation's members and
-`interaction_admin`. A user with table read alone gets the message rows with every field empty;
-with only `virtual_agent_admin` and `interaction_agent` it was the same. `interaction_admin` is an
+table read to `interaction_admin`, and the read ACLs on `sys_cs_message` (`canReadMessage`) let
+only a message's creator, the conversation's members and `interaction_admin` read it. Any other
+reader, with `snc_read_only` or with `virtual_agent_admin` and `interaction_agent`, gets no
+message rows at all: the records exist, but none are readable. (An earlier measurement saw rows
+with every field empty instead; Straiker reports that case as well.) `interaction_admin` is an
 administrative role for all interactions and conversations on the instance, not only the Virtual
 Agent's; `snc_read_only` limits it to reading. Setup grants `interaction_admin` to this user only:
 it stops if the Discover or Ascend user ends up with it.
 
+<a id="least-privilege"></a>
 **Least privilege.** With `--monitor-least-privilege`, setup does not grant `interaction_admin`.
 It prints what a security administrator creates instead, because ACLs need an elevated
 `security_admin` session:
 
-1. A role `straiker_monitor_reader`, with no contained roles.
+1. A role `straiker_monitor_reader`, with no contained roles. Setup checks: it refuses to grant
+   the role if it contains, directly or through other roles, `interaction_admin` or an admin role.
 2. For each active read ACL the instance has on `sys_cs_conversation`, `sys_cs_message` and their
    fields, a new read ACL with the **same name** that requires `straiker_monitor_reader`, with the
    description `Straiker Defend: Virtual Agent conversations`. Setup looks the names up and lists
-   them; the one that hides message text is `sys_cs_message.*` or `sys_cs_message.payload`.
-   ServiceNow checks the most specific ACL name that matches a field, so an ACL with a new, more
+   them. The record ACL `sys_cs_message` is the one that hides messages from other readers, so it
+   is required; mirror the field ACLs (such as `sys_cs_message.*` or `sys_cs_message.payload`)
+   too, or the message text can come back empty. ServiceNow checks the most specific ACL name that matches a field, so an ACL with a new, more
    specific name (`sys_cs_message.payload` where only `sys_cs_message.*` exists) would hide that
    field from every other user. Same-name ACLs only add access.
 3. Re-run setup with the same arguments: it grants `straiker_monitor_reader` to `<monitor>`.
 
-Until then, Straiker's connection check reports the message text as denied by a field ACL. An
+Until then, Straiker's connection check reports that `sys_cs_message` records exist but none are
+readable. An
 existing `<monitor>` that holds `interaction_admin` is refused in this mode: remove the role first
 (after the ACLs exist, or monitoring stops).
 
 **An existing `<monitor>` user**, for example one an earlier prototype created, is reused when it is
-web-service-only, active and holds no direct role beyond `snc_read_only`, `interaction_admin` and
-`straiker_monitor_reader`; setup grants what is missing and adds its OAuth application. With
+named `Straiker Monitor` (first and last name), web-service-only, active, and holds no direct role
+beyond `snc_read_only`, `interaction_admin` and `straiker_monitor_reader`; setup grants what is missing and adds its OAuth application. With
 `--auth password` it keeps its password, which Straiker does not know: re-run with `--rotate`.
-Anything else about it makes setup stop before the first change. Teardown deletes a user of this
-shape whoever created it, as it does for Discover and Ascend.
+Anything else about it makes setup stop before the first change; a user with another name is
+refused because teardown, which removes only users of setup's shape, would keep it. Teardown
+deletes a user of this shape whoever created it, as it does for Discover and Ascend.
 
 **Retention.** Straiker reads only what the instance still stores: on the first run it looks back
 7 days, then every 15 minutes. Conversations your instance cleans up before then are never read.
@@ -348,7 +355,9 @@ the text in brackets on each label is the field name.
 Straiker then verifies the connection: it signs in as each user, reads one record from each
 Discover table (reporting each as ok, denied or unavailable), with Ascend sends one Virtual Agent
 API request that sets a time zone and does not start a conversation, and with Defend reads one
-conversation and one message (an empty message text means a field ACL hid it).
+conversation and one message. If `sys_cs_message` records exist but none are readable, it says
+to grant `interaction_admin` or the custom read role (`setup.sh --monitor`); a message whose text
+comes back empty means a field ACL hid it.
 
 ## Rotate or remove
 

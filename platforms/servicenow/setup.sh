@@ -89,7 +89,8 @@ What it does:
   channel set to synchronous, and two business rules so the token can only ever chat as that
   user.
   Defend monitoring (only with --monitor): a web-service-only user with snc_read_only and
-  interaction_admin, which it needs to read message text. snc_read_only makes it read-only.
+  interaction_admin, which it needs to read Virtual Agent messages. snc_read_only makes it
+  read-only.
 
 Output: the values to paste into Straiker, printed once to stdout. A re-run keeps existing
 credentials (and says "unchanged") unless you pass --rotate.
@@ -431,14 +432,18 @@ fi
 
 # ── Preflight: the Straiker accounts and their OAuth applications (read-only) ─
 
-# check_user NAME EMAIL ALLOWED_ROLES: an existing user must be web-service-only, active, not
-# locked out, have the email given (Ascend), and hold no direct role setup would not grant.
-# Prints the user's sys_id, or nothing when it does not exist yet.
+# check_user NAME EMAIL ALLOWED_ROLES [LAST_NAME]: an existing user must be web-service-only, active,
+# not locked out, have the email given (Ascend), and hold no direct role setup would not grant. With
+# LAST_NAME (the Defend monitor), it must also be named "Straiker LAST_NAME", the shape teardown
+# removes. Prints the user's sys_id, or nothing when it does not exist yet.
 check_user() {
-  local name="$1" email="$2" allowed="$3 snc_internal" row uid r roles extra=""
-  row="$(one sys_user "user_name=$name" 'sys_id,active,locked_out,web_service_access_only,email')" || exit 1
+  local name="$1" email="$2" allowed="$3 snc_internal" last="${4:-}" row uid r roles extra=""
+  row="$(one sys_user "user_name=$name" 'sys_id,active,locked_out,web_service_access_only,email,first_name,last_name')" || exit 1
   [[ -n "$row" ]] || return 0
   uid="$(jf "$row" sys_id)"
+  if [[ -n "$last" && ( "$(jf "$row" first_name)" != Straiker || "$(jf "$row" last_name)" != "$last" ) ]]; then
+    die "user '$name' exists but is not named 'Straiker $last', so teardown would not remove it. Rename it to 'Straiker $last', or choose another name"
+  fi
   [[ "$(jf "$row" web_service_access_only)" == true ]] \
     || die "user '$name' exists and is not web-service-only. Setup does not adopt an interactive account: choose another name or remove it"
   [[ "$(jf "$row" active)" == true && "$(jf "$row" locked_out)" != true ]] \
@@ -474,7 +479,7 @@ ASCEND_ID=""
 MONITOR_ALLOWED="snc_read_only $INTERACTION_ADMIN $MONITOR_LP_ROLE"
 [[ "$MONITOR_LP" == 0 ]] || MONITOR_ALLOWED="snc_read_only $MONITOR_LP_ROLE"
 MONITOR_ID=""
-[[ "$MONITOR" == 0 ]] || MONITOR_ID="$(check_user "$MONITOR_USER" "" "$MONITOR_ALLOWED")"
+[[ "$MONITOR" == 0 ]] || MONITOR_ID="$(check_user "$MONITOR_USER" "" "$MONITOR_ALLOWED" Monitor)"
 DISCOVER_APP_ROW=""
 ASCEND_APP_ROW=""
 MONITOR_APP_ROW=""
@@ -489,9 +494,27 @@ MONITOR_LP_ACLS=""
 if [[ "$MONITOR" == 1 && "$OFFLINE" == 0 ]]; then
   if [[ "$MONITOR_LP" == 0 ]]; then
     [[ -n "$(one sys_user_role "name=$INTERACTION_ADMIN" 'sys_id')" ]] \
-      || die "role $INTERACTION_ADMIN does not exist on this instance, so the monitor could not read message text. Use --monitor-least-privilege"
+      || die "role $INTERACTION_ADMIN does not exist on this instance, so the monitor could not read Virtual Agent messages. Use --monitor-least-privilege"
   else
     [[ -z "$(one sys_user_role "name=$MONITOR_LP_ROLE" 'sys_id')" ]] || MONITOR_LP_ROLE_FOUND=1
+    if [[ "$MONITOR_LP_ROLE_FOUND" == 1 ]]; then
+      # Whatever the custom role contains, directly or through other roles, the monitor would get.
+      # Setup grants it only when that is no admin role and not interaction_admin.
+      lp_seen=" $MONITOR_LP_ROLE "
+      lp_todo="$MONITOR_LP_ROLE"
+      while [[ -n "$lp_todo" ]]; do
+        lp_next=""
+        for c in $lp_todo; do
+          for r in $(rows sys_user_role_contains "role.name=$c" 'contains.name' 200 | jq -r '.[]["contains.name"] // empty' | sort -u); do
+            if has_word "$REFUSED_ROLES $INTERACTION_ADMIN" "$r"; then
+              die "role $MONITOR_LP_ROLE contains $r (through $c), which the monitor would then hold. Remove $r from it, then re-run"
+            fi
+            has_word "$lp_seen" "$r" || { lp_seen="$lp_seen$r "; lp_next="$lp_next $r"; }
+          done
+        done
+        lp_todo="$lp_next"
+      done
+    fi
     # The read ACLs a security administrator mirrors for the custom role. Optional: when the admin
     # cannot read them, the printed advice says how to find them by hand.
     api GET "/api/now/table/sys_security_acl" "" -G \
@@ -733,8 +756,9 @@ if [[ "$MONITOR" == 1 ]]; then
   fi
   grant_role "$MONITOR_ID" "$MONITOR_USER" snc_read_only "$MONITOR_NEW"
   if [[ "$MONITOR_LP" == 0 ]]; then
-    note "$INTERACTION_ADMIN: the message field ACL shows message text only to the conversation's"
-    note "members and to $INTERACTION_ADMIN. snc_read_only keeps it from changing anything."
+    note "$INTERACTION_ADMIN: the read ACLs on sys_cs_message let only a message's creator, the"
+    note "conversation's members and $INTERACTION_ADMIN read it; any other reader gets no messages."
+    note "snc_read_only keeps it from changing anything."
     grant_role "$MONITOR_ID" "$MONITOR_USER" "$INTERACTION_ADMIN" "$MONITOR_NEW"
     check_effective_roles "$MONITOR_ID" "$MONITOR_USER" "$INTERACTION_ADMIN"
   else
@@ -894,19 +918,26 @@ fi
 monitor_lp_text() {
   local a
   printf '\nDefend least privilege, for a security administrator (ACLs need an elevated security_admin\n'
-  printf 'session, so setup does not create them). Until they exist, Straiker reports the message text\n'
-  printf 'as denied by a field ACL.\n'
+  printf 'session, so setup does not create them). Until they exist, Straiker reports that sys_cs_message\n'
+  printf 'records exist but none are readable.\n'
   printf '  1. Role %s, with no contained roles and Elevated privilege cleared.\n' "$MONITOR_LP_ROLE"
   printf '  2. For each read ACL below, a new ACL with the same Name, Type record, Operation read,\n'
   printf '     Decision type Allow If, Requires role %s, and the Description\n' "$MONITOR_LP_ROLE"
   printf '     "%s" (teardown lists ACLs with it):\n' "$MONITOR_ACL_DESCRIPTION"
   if [[ -n "$MONITOR_LP_ACLS" ]]; then
     printf '       read ACLs found on this instance:\n'
-    for a in $MONITOR_LP_ACLS; do printf '         %s\n' "$a"; done
+    for a in $MONITOR_LP_ACLS; do
+      if [[ "$a" == sys_cs_message ]]; then
+        printf '         %s   (the one that hides messages from other readers: required)\n' "$a"
+      else
+        printf '         %s\n' "$a"
+      fi
+    done
   else
-    printf '       sys_cs_conversation, sys_cs_message, and each read ACL on their fields (the one that\n'
-    printf '       hides message text is sys_cs_message.* or sys_cs_message.payload). Find them under\n'
-    printf '       System Security > Access Control (ACL): Name starts with sys_cs_, Operation read.\n'
+    printf '       sys_cs_message (the record ACL that hides messages from other readers: required),\n'
+    printf '       sys_cs_conversation, and each read ACL on their fields, such as sys_cs_message.* or\n'
+    printf '       sys_cs_message.payload. Find them under System Security > Access Control (ACL):\n'
+    printf '       Name starts with sys_cs_, Operation read.\n'
   fi
   printf '     Use only ACL names the instance already has. ServiceNow checks the most specific ACL name\n'
   printf '     that matches a field, so a new, more specific one (sys_cs_message.payload where only\n'
