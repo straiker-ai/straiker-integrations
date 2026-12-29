@@ -2,7 +2,8 @@
 
 `setup.sh` connects one ServiceNow instance to Straiker. It creates (or reuses) a read-only
 Discover user and, with `--ascend`, a separate Ascend user that Straiker's red-team tests chat with
-your Virtual Agent as, through ServiceNow's Virtual Agent API. Each user signs in with its own
+your Virtual Agent as, through ServiceNow's Virtual Agent API, and with `--monitor`, a read-only
+monitoring user that Straiker Defend reads Virtual Agent conversations with. Each user signs in with its own
 OAuth client-credentials application (recommended) or its own password. The script prints the
 values to paste into the Straiker console. `teardown.sh` removes what it created.
 
@@ -16,15 +17,17 @@ instance, and printed once.
 | --- | --- |
 | Discover | Inventories the instance's AI: the Virtual Agent and its published topics, Now Assist skills, the generative AI models configured, and AI Agent Studio agents where that product is installed. Reads configuration only, never conversations. User: `straiker_discover`. Always created. |
 | Ascend | Sends red-team test prompts to the instance's **Virtual Agent** (classic topics, answered synchronously) through the Virtual Agent API, as a test user with no roles. User: `straiker_ascend`, created only with `--ascend`. AI Agent Studio agents and Now Assist answers are not tested yet: the Virtual Agent API serves them only asynchronously. |
-| Defend | Not used. |
+| Defend | Monitors the **Virtual Agent's conversations** after they happen: every 15 minutes it reads new conversations and their messages, rebuilds each user turn with the replies, and scores it. It reports what it finds and cannot block a reply (ServiceNow has no guardrail hook for the Virtual Agent). User: `straiker_monitor`, created only with `--monitor`. See [Defend monitoring](#defend-monitoring). |
 
 Each product has its own user and its own credential, so the Discover credential can never chat
-with the Virtual Agent and the Ascend credential can never read configuration.
+with the Virtual Agent or read conversations, the Ascend credential can never read configuration,
+and the Defend credential can only read.
 
 ## What it creates in your account
 
 Names in angle brackets are your arguments. `<discover>` is `straiker_discover` unless you pass
-`--discover-user`, and `<ascend>` is `straiker_ascend` unless you pass `--ascend-user`.
+`--discover-user`, `<ascend>` is `straiker_ascend` unless you pass `--ascend-user`, and `<monitor>`
+is `straiker_monitor` unless you pass `--monitor-user`.
 
 **Discover** (always)
 
@@ -109,12 +112,67 @@ create (it marks its records in their description). A re-run updates a guard rul
 script differs from the current release's (the output says `updated guard rule`), so re-running a
 newer release brings in its fixes; it also undoes local edits to the rules.
 
+<a id="defend-monitoring"></a>
+**Defend monitoring** (only with `--monitor`)
+
+| Item | Where | Why |
+| --- | --- | --- |
+| User `<monitor>`: first name `Straiker`, last name `Monitor`, **Web service access only**, active, no password reset. A random password only with `--auth password`. | `sys_user` | The identity Straiker reads conversations as. It never chats with the Virtual Agent. |
+| Role `snc_read_only` | `sys_user_has_role` | Makes the user read-only, as for Discover. |
+| Role `interaction_admin` (not with `--monitor-least-privilege`) | `sys_user_has_role` | Reads `sys_cs_conversation` and the text of `sys_cs_message`. See below. |
+
+Defend reads, with `GET` only: `sys_cs_conversation` (state, times, channel, topic, the user who
+started it) and `sys_cs_message` (each message's direction, order, type and `payload`, the text).
+It **cannot** change any record (snc_read_only), chat with the Virtual Agent, or sign in to the UI.
+It skips input the Virtual Agent marks sensitive (`is_sensitive`).
+
+**Why `interaction_admin`.** Measured on a Brazil developer instance: `sys_cs_conversation` grants
+table read to `interaction_admin`, and a field ACL on `sys_cs_message` (its script calls
+`canReadMessage`) shows a message's fields only to its creator, the conversation's members and
+`interaction_admin`. A user with table read alone gets the message rows with every field empty;
+with only `virtual_agent_admin` and `interaction_agent` it was the same. `interaction_admin` is an
+administrative role for all interactions and conversations on the instance, not only the Virtual
+Agent's; `snc_read_only` limits it to reading. Setup grants `interaction_admin` to this user only:
+it stops if the Discover or Ascend user ends up with it.
+
+**Least privilege.** With `--monitor-least-privilege`, setup does not grant `interaction_admin`.
+It prints what a security administrator creates instead, because ACLs need an elevated
+`security_admin` session:
+
+1. A role `straiker_monitor_reader`, with no contained roles.
+2. For each active read ACL the instance has on `sys_cs_conversation`, `sys_cs_message` and their
+   fields, a new read ACL with the **same name** that requires `straiker_monitor_reader`, with the
+   description `Straiker Defend: Virtual Agent conversations`. Setup looks the names up and lists
+   them; the one that hides message text is `sys_cs_message.*` or `sys_cs_message.payload`.
+   ServiceNow checks the most specific ACL name that matches a field, so an ACL with a new, more
+   specific name (`sys_cs_message.payload` where only `sys_cs_message.*` exists) would hide that
+   field from every other user. Same-name ACLs only add access.
+3. Re-run setup with the same arguments: it grants `straiker_monitor_reader` to `<monitor>`.
+
+Until then, Straiker's connection check reports the message text as denied by a field ACL. An
+existing `<monitor>` that holds `interaction_admin` is refused in this mode: remove the role first
+(after the ACLs exist, or monitoring stops).
+
+**An existing `<monitor>` user**, for example one an earlier prototype created, is reused when it is
+web-service-only, active and holds no direct role beyond `snc_read_only`, `interaction_admin` and
+`straiker_monitor_reader`; setup grants what is missing and adds its OAuth application. With
+`--auth password` it keeps its password, which Straiker does not know: re-run with `--rotate`.
+Anything else about it makes setup stop before the first change. Teardown deletes a user of this
+shape whoever created it, as it does for Discover and Ascend.
+
+**Retention.** Straiker reads only what the instance still stores: on the first run it looks back
+7 days, then every 15 minutes. Conversations your instance cleans up before then are never read.
+Setup does not change how long ServiceNow keeps conversations. The turns Straiker scores are kept
+in Straiker under your tenant's retention; removing access stops new reads and deletes nothing
+Straiker already holds.
+
 **OAuth** (only with `--auth oauth`, the default)
 
 | Item | Where | Why |
 | --- | --- | --- |
 | OAuth application **Straiker Discover (`<discover>`)**: type OAuth Client (`type = client`), **OAuth Application User** (`user`) = `<discover>`, inbound grant type Client Credentials (`inbound_grant_type = client_credential`), not public, active. A random client secret is then set on it (see below) | `oauth_entity` (System OAuth > Application Registry) | Straiker gets a token with the client-credentials grant (`POST /oauth_token.do`) and acts as `<discover>`. |
 | OAuth application **Straiker Ascend (`<ascend>`)**, the same with `<ascend>`, only with `--ascend` | `oauth_entity` | The same for Ascend. |
+| OAuth application **Straiker Monitor (`<monitor>`)**, the same with `<monitor>`, only with `--monitor` | `oauth_entity` | The same for Defend monitoring. |
 | System property `glide.oauth.inbound.client.credential.grant_type.enabled` = `true`, **only with `--enable-client-credentials`** (created if missing) | `sys_properties` | ServiceNow refuses client-credentials tokens until it is true. It is **instance-wide**: every OAuth client with an OAuth Application User may then use the grant. Without the flag, setup reports its value and leaves it. |
 
 These are the fields of an inbound OAuth client ("Create an OAuth API endpoint for external
@@ -129,8 +187,9 @@ Brazil, a secret sent in the create request is not stored usably, and token requ
 Tokens are ServiceNow's default opaque tokens; no auth scope is needed. To narrow what a token may
 call, you can add a REST API Auth Scope to each application (for Discover, `GET` on `/api/now/table`).
 
-The scripts never grant an admin role, never change ACLs, and never change a user other than the
-ones they create. They do read other users in two places: setup looks users up by email to check
+The scripts grant no admin role except `interaction_admin`, to the monitoring user only, where
+`snc_read_only` keeps it from changing anything. They never change ACLs, and never change a user
+other than the ones they create. They do read other users in two places: setup looks users up by email to check
 that the Ascend email is unique, and checks the admin's roles. The Ascend lookup guard rule narrows
 one query on `sys_user` (the Virtual Agent API's auto-link lookup, above) and no other. Setup never
 adopts an existing user that is not web-service-only.
@@ -165,6 +224,8 @@ adopts an existing user that is not web-service-only.
   ServiceNow Store, with the Virtual Agent (`com.glide.cs.chatbot`) active, and an email address
   for the Ascend user that no other user has (for example `straiker-ascend@<your domain>`; it never
   receives mail).
+- For `--monitor-least-privilege`: a security administrator who can add read ACLs (see
+  [Defend monitoring](#defend-monitoring)).
 - For `--auth oauth`: an admin who can decide to set
   `glide.oauth.inbound.client.credential.grant_type.enabled` to true on the instance (see above).
 
@@ -203,6 +264,9 @@ unset SERVICENOW_ADMIN_PASSWORD
 | `--ascend-email EMAIL` | Required with `--ascend` | The Ascend user's email, unique on the instance. |
 | `--discover-user NAME` | `straiker_discover` | Discover user name. `admin` and `administrator` are refused. |
 | `--ascend-user NAME` | `straiker_ascend` | Ascend user name. |
+| `--monitor` | Off | Create the Defend monitoring user. |
+| `--monitor-least-privilege` | Off | With `--monitor`: grant `straiker_monitor_reader` (once a security administrator has created it) instead of `interaction_admin`, and print that role and its read ACLs. |
+| `--monitor-user NAME` | `straiker_monitor` | Defend monitoring user name. Must differ from the Discover and Ascend users. |
 | `--enable-client-credentials` | Off | With `--auth oauth`: set the instance-wide property `glide.oauth.inbound.client.credential.grant_type.enabled` to true. |
 | `--rotate` | Off | Mint new credentials for users and records that already exist. See [Rotate or remove](#rotate-or-remove). |
 | `--dry-run` | Off | Print every request that would change the instance, with placeholders for credentials, and make none. Without `--admin-user` it looks nothing up and shows everything as new. |
@@ -249,6 +313,9 @@ On a ServiceNow Brazil (patch 2m) developer instance with Virtual Agent API 4.4.
   create (the prototype measured password sign-in), and `--rotate`.
 - Whether the system property is still required on recent releases: the run above set it.
 - `sn_aia.viewer` and the AI Agent Studio reads: the instance has no AI Agent Studio.
+- `--monitor` and `--monitor-least-privilege` with these scripts. The monitoring user's roles and
+  what they can read were measured with the prototype these records come from; the least-privilege
+  ACLs were not.
 
 If a step fails, the script prints ServiceNow's error and stops. Fix the cause and re-run.
 
@@ -272,10 +339,16 @@ the text in brackets on each label is the field name.
 | Ascend password `[ascend_password]` | Password only |
 | Ascend email `[ascend_email]` | `<ascend email>` |
 | Virtual Agent API token `[ascend_va_token]` | The token |
+| Monitor Virtual Agent conversations with Straiker Defend `[defend_enabled]` | Tick it only if you ran with `--monitor` |
+| Defend user name `[defend_username]` | `<monitor>` |
+| Defend OAuth client ID `[defend_client_id]` | OAuth only |
+| Defend OAuth client secret `[defend_client_secret]` | OAuth only |
+| Defend password `[defend_password]` | Password only |
 
 Straiker then verifies the connection: it signs in as each user, reads one record from each
-Discover table (reporting each as ok, denied or unavailable), and, with Ascend, sends one
-Virtual Agent API request that sets a time zone and does not start a conversation.
+Discover table (reporting each as ok, denied or unavailable), with Ascend sends one Virtual Agent
+API request that sets a time zone and does not start a conversation, and with Defend reads one
+conversation and one message (an empty message text means a field ACL hid it).
 
 ## Rotate or remove
 
@@ -301,19 +374,22 @@ It lists what it found and asks you to type `delete` (or pass `--yes`). Then, in
 4. Deletes the two guard business rules (only after the token is gone).
 5. Deletes the Ascend OAuth application, the Ascend user's Virtual Agent account links
    (`provider_user_map`) and channel profiles (`sys_cs_channel_user_profile`), and the Ascend user.
-6. Deletes the Discover OAuth application and the Discover user, which removes its role grants.
+6. Deletes the Defend monitoring OAuth application and the monitoring user, which removes its
+   role grants.
+7. Deletes the Discover OAuth application and the Discover user, which removes its role grants.
 
 Steps run in this order and teardown stops at the first one that fails, saying that nothing after
 it was changed; fix the cause and re-run it. So the guard rules are only deleted once the provider
 is cleared and the message auth and token are gone. Channel profiles are those linked to the Ascend
 user or whose channel user ID starts with `<ascend>-` (each Ascend session, and the console's
 verify request, use such an ID). It touches only records that carry setup's marker, and users that are web-service-only, named
-`Straiker Discover` or `Straiker Ascend`, and hold no role setup does not grant. Anything else is
+`Straiker Discover`, `Straiker Ascend` or `Straiker Monitor`, and hold no role setup does not grant. Anything else is
 listed as kept, with the reason. It keeps Virtual Agent conversations and interactions, and the
 instance property `glide.oauth.inbound.client.credential.grant_type.enabled`, because other OAuth
 clients may rely on it; pass `--disable-client-credentials` to set it back to false. It cannot
-delete the optional [published topics ACL](#published-topics); it lists it for a security
-administrator to delete. Remove the integration in the Straiker console too.
+delete the optional [published topics ACL](#published-topics), or the
+[least-privilege](#defend-monitoring) role and ACLs; it lists them for a security administrator to
+delete. Remove the integration in the Straiker console too.
 
 ## Related
 
