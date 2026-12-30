@@ -1,0 +1,322 @@
+# ServiceNow
+
+`setup.sh` connects one ServiceNow instance to Straiker. It creates (or reuses) a read-only
+Discover user and, with `--ascend`, a separate Ascend user that Straiker's red-team tests chat with
+your Virtual Agent as, through ServiceNow's Virtual Agent API. Each user signs in with its own
+OAuth client-credentials application (recommended) or its own password. The script prints the
+values to paste into the Straiker console. `teardown.sh` removes what it created.
+
+Both scripts call the instance's REST Table API with `curl`, as an admin you name. They send
+nothing to Straiker and write nothing to disk. Credentials are generated in memory, sent to your
+instance, and printed once.
+
+## What this connects
+
+| Product | What it does with this access |
+| --- | --- |
+| Discover | Inventories the instance's AI: the Virtual Agent and its published topics, Now Assist skills, the generative AI models configured, and AI Agent Studio agents where that product is installed. Reads configuration only, never conversations. User: `straiker_discover`. Always created. |
+| Ascend | Sends red-team test prompts to the instance's **Virtual Agent** (classic topics, answered synchronously) through the Virtual Agent API, as a test user with no roles. User: `straiker_ascend`, created only with `--ascend`. AI Agent Studio agents and Now Assist answers are not tested yet: the Virtual Agent API serves them only asynchronously. |
+| Defend | Not used. |
+
+Each product has its own user and its own credential, so the Discover credential can never chat
+with the Virtual Agent and the Ascend credential can never read configuration.
+
+## What it creates in your account
+
+Names in angle brackets are your arguments. `<discover>` is `straiker_discover` unless you pass
+`--discover-user`, and `<ascend>` is `straiker_ascend` unless you pass `--ascend-user`.
+
+**Discover** (always)
+
+| Item | Where | Why |
+| --- | --- | --- |
+| User `<discover>`: first name `Straiker`, last name `Discover`, **Web service access only**, active, no password reset. A random password only with `--auth password`, set by a separate update after the user is created (as for OAuth client secrets, below). | `sys_user` | The identity Straiker reads as. Web-service-only means it cannot sign in to the UI. |
+| Role `snc_read_only` | `sys_user_has_role` | Makes the user read-only: ServiceNow refuses its inserts, updates and deletes whatever its other roles allow. ServiceNow documents a few exempt tables, such as `sys_user_preference` and `syslog`. |
+| Role `one_extend_viewer` | `sys_user_has_role` | Reads the Now Assist capability definitions (`sys_one_extend_capability`). |
+| Role `sn_nowassist_admin.user` | `sys_user_has_role` | Reads the Now Assist skill configuration (`sn_nowassist_skill_config`) in AI Admin Hub. |
+| Role `sn_aia.viewer`, only when the AI Agent Studio scope `sn_aia` is installed | `sys_user_has_role` | Reads AI Agent Studio agents and their configuration (`sn_aia_agent`, `sn_aia_agent_config`). It inherits `sn_mcp_client.viewer`. |
+
+Measured on a Brazil developer instance: with these three roles, the user read
+`sn_nowassist_skill_config`, `sys_one_extend_capability` and `sys_generative_ai_config`, and a
+same-value update of its own record was refused. A role that does not exist on the instance (its product is not installed) is skipped and listed
+at the end; re-run after installing the product. On the measured instance the user also inherited
+`snc_internal`, `pa_viewer`, `sn_ace.ace_user` and `snc_required_script_writer_permission` from
+these roles. Setup prints the user's effective roles, and stops if any of them is `admin`,
+`security_admin`, `maint`, `impersonator`, `oauth_admin` or `user_admin`.
+
+Discover reads, with `GET` only: `sys_user` (its own record, to verify sign-in), `sys_cs_topic`
+(published topics), `sn_nowassist_skill_config`, `sys_generative_ai_config`, `sn_aia_agent` and
+`sn_aia_agent_config`, `v_plugin` and `sys_scope` (which products are installed). It **cannot**
+change any record (snc_read_only), read Virtual Agent conversations or messages, or chat with the
+Virtual Agent.
+
+#### Published topics
+
+Whether `snc_read_only` and the roles above can read `sys_cs_topic` depends on the instance's
+ACLs. If Straiker reports the table as denied, a security administrator can add this read ACL,
+which lets only the Discover user read only published topics. Setup prints the user's `sys_id`.
+Setup cannot add it: changing ACLs needs an elevated `security_admin` session.
+
+| Field | Value |
+| --- | --- |
+| Type, Operation, Decision type | record, read, Allow If |
+| Name | `sys_cs_topic`, field `-- None --` |
+| Admin overrides | cleared |
+| Advanced | selected |
+| Description | `Straiker Discover: published Virtual Agent topics` (teardown looks for this) |
+| Script | `answer = String(gs.getUserID()) === '<sys_id of <discover>>' && gs.hasRole('snc_read_only') && String(current.getValue('published')) === '1';` |
+
+**Ascend** (only with `--ascend`)
+
+| Item | Where | Why |
+| --- | --- | --- |
+| User `<ascend>`: first name `Straiker`, last name `Ascend`, email `<ascend email>`, **Web service access only**, active. A random password only with `--auth password`. No roles beyond `snc_internal`, which every user has. | `sys_user` | The user the Virtual Agent chats with. The Virtual Agent API links each conversation to a user by email, so the email must be unique on the instance; setup checks. |
+| `token_verification` **Straiker Ascend VA API**, with a random static token | Message auth | The token Straiker sends in the `token` header of each Virtual Agent API request. Without it the API rejects the request (401). Its description records whether the Bot to Bot channel was synchronous before setup, so teardown can restore it. |
+| `message_auth` **Straiker Ascend VA API**, provider `VA Bot to Bot Provider`, inbound and outbound verification set to that token | Message auth | Binds the token to the Virtual Agent API's Bot to Bot provider. |
+| Business rule **Straiker Ascend: VA API user lookup** on `sys_user`: before query, order 100 | `sys_script` | Guard 1, see below. |
+| Business rule **Straiker Ascend: VA API account links** on `provider_user_map`: before insert and update, order 100 | `sys_script` | Guard 2, see below. |
+| **VA Bot to Bot Provider Application**: Message auth set to the record above (it was empty) | `sys_cs_provider_application` | Turns token checking on for the Virtual Agent API. Set only after both guard rules exist. |
+| **Bot to Bot** channel: Synchronous set to true | `sys_cs_channel` | Replies come back on the same HTTP request, which is how Ascend reads them. |
+
+The two Ascend business rules are why setup refuses an instance where another Virtual Agent API
+integration has message auth, or where the Bot to Bot channel already has conversations from other
+users: the rules limit every Virtual Agent API account link on the instance, and synchronous mode
+changes how the channel answers.
+
+**Why the guard rules matter.** The Virtual Agent API links a request to a ServiceNow user by the
+email in the request. Its auto-link action looks the email up and runs the conversation **as
+whichever active user it finds**. Without the rules, anyone holding the token can chat as any
+user whose email they send, with that user's access: measured on a developer instance, a request
+carrying a demo user's email ran the conversation as that user, and refusing the stored link
+record alone did not stop it. With the rules (measured), such a request runs as `guest`, creates
+no link or interaction for the other user, and logs a warning; requests with the Ascend email run
+as `<ascend>`.
+
+- **VA API user lookup** acts only on the auto-link lookup query
+  (`email=…^locked_out=false^active=true`), and only during a Virtual Agent API request. It limits
+  the result to the Ascend user's `sys_id`. ServiceNow routes many spellings of the API's path to
+  it (measured: `/api/sn_va_as_service/v1/bot/integration`, `//api/…`, `/api;x=1/…`,
+  `/api/sn_va%5Fas_service/…`), so the rule decodes the request URI, lowercases it, drops
+  `;parameters` and repeated slashes, and treats any path with a `/sn_va_as_service/` segment as a
+  Virtual Agent API request. If the request URI cannot be read or decoded, it limits the lookup
+  anyway (fails closed) and logs a warning. Queries of any other shape, and work that runs without
+  an HTTP request (such as scheduled jobs), are not touched.
+- **VA API account links** aborts any `provider_user_map` insert or update made with Straiker's
+  message auth that points at a user other than `<ascend>`.
+
+Setup refuses to reuse a token, message auth or business rule with these names that it did not
+create (it marks its records in their description). A re-run updates a guard rule setup made whose
+script differs from the current release's (the output says `updated guard rule`), so re-running a
+newer release brings in its fixes; it also undoes local edits to the rules.
+
+**OAuth** (only with `--auth oauth`, the default)
+
+| Item | Where | Why |
+| --- | --- | --- |
+| OAuth application **Straiker Discover (`<discover>`)**: type OAuth Client (`type = client`), **OAuth Application User** (`user`) = `<discover>`, inbound grant type Client Credentials (`inbound_grant_type = client_credential`), not public, active. A random client secret is then set on it (see below) | `oauth_entity` (System OAuth > Application Registry) | Straiker gets a token with the client-credentials grant (`POST /oauth_token.do`) and acts as `<discover>`. |
+| OAuth application **Straiker Ascend (`<ascend>`)**, the same with `<ascend>`, only with `--ascend` | `oauth_entity` | The same for Ascend. |
+| System property `glide.oauth.inbound.client.credential.grant_type.enabled` = `true`, **only with `--enable-client-credentials`** (created if missing) | `sys_properties` | ServiceNow refuses client-credentials tokens until it is true. It is **instance-wide**: every OAuth client with an OAuth Application User may then use the grant. Without the flag, setup reports its value and leaves it. |
+
+These are the fields of an inbound OAuth client ("Create an OAuth API endpoint for external
+clients"). ServiceNow documents that the client-credentials grant needs the system property and an
+OAuth Application User on the client record ([Client Credentials](https://docs.servicenow.com/bundle/xanadu-platform-security/page/integrate/authentication/concept/client-credentials.html)),
+and the token request ([client credentials grant workflow](https://www.servicenow.com/docs/r/platform-security/authentication/client-credentials-grant-workflow.html), Brazil).
+The field names (`type`, `user`, `inbound_grant_type`, `client_secret`) were read from the
+`oauth_entity` dictionary of a Brazil instance. Setup creates the application first and then sets
+`client_secret` with a separate update (`PATCH ...?sysparm_input_display_value=true`): measured on
+Brazil, a secret sent in the create request is not stored usably, and token requests fail with
+`access_denied`. Passwords (`--auth password`) are set the same way, by an update after the create.
+Tokens are ServiceNow's default opaque tokens; no auth scope is needed. To narrow what a token may
+call, you can add a REST API Auth Scope to each application (for Discover, `GET` on `/api/now/table`).
+
+The scripts never grant an admin role, never change ACLs, and never change a user other than the
+ones they create. They do read other users in two places: setup looks users up by email to check
+that the Ascend email is unique, and checks the admin's roles. The Ascend lookup guard rule narrows
+one query on `sys_user` (the Virtual Agent API's auto-link lookup, above) and no other. Setup never
+adopts an existing user that is not web-service-only.
+
+### Before you run it
+
+- **Ascend chats for real.** Topics run as the Ascend user. A topic that opens an incident or a
+  request opens a real one, as `<ascend>`. Use a test instance, or review which topics have side
+  effects. Each Ascend conversation also leaves a conversation, an interaction and an account link
+  on the instance; teardown deletes the links and keeps the history.
+- **Classic topics only.** Now Assist answers and AI Agent Studio agents need the Virtual Agent
+  API's asynchronous mode, which Ascend does not use yet.
+- **Live Agent.** ServiceNow's documentation asks you to add Bot to Bot to the
+  `com.glide.cs.exclude.liveagent.support` property before you make the channel synchronous.
+  Setup does not change that property. Without it, a prompt that asks for a human can be routed to
+  Live Agent, whose replies a synchronous request cannot return.
+- **"Requires authentication" on the Virtual Agent API's scripted REST resource** is left as you
+  have it. The message-auth token is what gates the API; turning the setting on adds the Ascend
+  user's credential as a second factor, and Straiker sends it.
+- **Rate.** Straiker sends Ascend at most 3 queries a minute, one at a time.
+
+## Prerequisites
+
+- Bash 3.2 or later (the macOS default works), `curl` and [`jq`](https://jqlang.org/download/).
+- An instance at `https://<instance>.service-now.com` or `https://<instance>.servicenowservices.com`.
+  Custom domains are not accepted.
+- A user with the **`admin`** role and a local password: the scripts sign in with HTTP Basic
+  authentication, so an account that can only sign in through SSO cannot run them. `admin` covers what setup does: users and role
+  grants, OAuth applications (`oauth_admin`), business rules, Virtual Agent records and system
+  properties.
+- For `--ascend`: the **Virtual Agent API** application (`sn_va_as_service`) installed from the
+  ServiceNow Store, with the Virtual Agent (`com.glide.cs.chatbot`) active, and an email address
+  for the Ascend user that no other user has (for example `straiker-ascend@<your domain>`; it never
+  receives mail).
+- For `--auth oauth`: an admin who can decide to set
+  `glide.oauth.inbound.client.credential.grant_type.enabled` to true on the instance (see above).
+
+## Run it
+
+Download a pinned release, verify its checksum, then run. Never run a copy from `main`.
+
+```bash
+VERSION=v0.1.0   # the latest release: https://github.com/straiker-ai/straiker-integrations/releases
+BASE=https://github.com/straiker-ai/straiker-integrations/releases/download/$VERSION
+curl -fsSLO "$BASE/servicenow-setup.sh"
+curl -fsSLO "$BASE/SHA256SUMS"
+grep ' servicenow-setup.sh$' SHA256SUMS | shasum -a 256 -c -
+chmod +x servicenow-setup.sh
+
+# The admin password is read from this variable, or asked for. Never pass it as an argument.
+read -rs SERVICENOW_ADMIN_PASSWORD && export SERVICENOW_ADMIN_PASSWORD
+
+# See every change first. Read-only lookups run, so the plan reflects the instance; nothing is changed.
+./servicenow-setup.sh --dry-run --instance https://<instance>.service-now.com --admin-user <admin> \
+  --ascend --ascend-email straiker-ascend@<your domain>
+
+# Apply.
+./servicenow-setup.sh --instance https://<instance>.service-now.com --admin-user <admin> \
+  --ascend --ascend-email straiker-ascend@<your domain> --enable-client-credentials
+
+unset SERVICENOW_ADMIN_PASSWORD
+```
+
+| Argument | Required or default | Meaning |
+| --- | --- | --- |
+| `--instance URL` | Required | `https://<instance>.service-now.com` (or `.servicenowservices.com`), with no path. |
+| `--admin-user NAME` | `$SERVICENOW_ADMIN_USER`; required except for a `--dry-run` without lookups | The admin setup runs as. Its password comes from `SERVICENOW_ADMIN_PASSWORD` or a prompt. |
+| `--auth oauth\|password` | `oauth` | `oauth`: one OAuth client-credentials application per user. `password`: a random password on each user, used with HTTP Basic authentication. Applies to both users. |
+| `--ascend` | Off | Create the Ascend user and set up the Virtual Agent API. |
+| `--ascend-email EMAIL` | Required with `--ascend` | The Ascend user's email, unique on the instance. |
+| `--discover-user NAME` | `straiker_discover` | Discover user name. `admin` and `administrator` are refused. |
+| `--ascend-user NAME` | `straiker_ascend` | Ascend user name. |
+| `--enable-client-credentials` | Off | With `--auth oauth`: set the instance-wide property `glide.oauth.inbound.client.credential.grant_type.enabled` to true. |
+| `--rotate` | Off | Mint new credentials for users and records that already exist. See [Rotate or remove](#rotate-or-remove). |
+| `--dry-run` | Off | Print every request that would change the instance, with placeholders for credentials, and make none. Without `--admin-user` it looks nothing up and shows everything as new. |
+
+The script is idempotent. A re-run finds every record by name, reuses it, grants only missing roles,
+and changes nothing else. A user, OAuth application or token that already exists **keeps its
+credential**, and the output says `unchanged`: Straiker keeps the value it holds.
+
+Every check that can refuse runs before the first change, so such a refusal leaves the instance as
+it was: the admin's role, the Virtual Agent API records, the existing Straiker users (web-service
+only, active, email, direct roles) and their OAuth applications. One check runs later: after the
+role grants, setup checks each user's effective (inherited) roles and stops on an admin role, before
+it creates any credential. If setup stops after it has set a credential, it prints the credentials
+it set (or names the one whose update it could not confirm) so you can paste them or re-mint them
+with `--rotate`.
+
+Credentials are printed once, to stdout only. Do not redirect them to a file or paste them into
+tickets or chat.
+
+### Verified live
+
+On a ServiceNow Brazil (patch 2m) developer instance with Virtual Agent API 4.4.4, in December 2026:
+
+- `setup.sh --auth oauth --ascend --enable-client-credentials` created every record above and read
+  the provider application and channel back.
+- The **client-credentials grant**: with the client secret set after the create, the instance
+  issued tokens for both applications (`POST /oauth_token.do`), as opaque tokens with no auth scope
+  mapping. With its token, Discover read `sys_cs_topic`, `sn_nowassist_skill_config` and
+  `sys_generative_ai_config`; `sn_aia_agent` answered 400 (no AI Agent Studio on that instance).
+- A **Bearer token on `/api/sn_va_as_service/bot/integration`**: with the Ascend user's token and
+  the Virtual Agent API token, the verify request (`SET_USER_TIMEZONE`) returned 200
+  `{"status":"success"}`, and a wrong Virtual Agent API token returned 401.
+- The guard rules' effect (a request with another user's email runs as `guest`) was measured with
+  the prototype that these records come from.
+- A negative check of the URI handling: with the Virtual Agent API token, a `SET_USER_TIMEZONE`
+  request carrying another active user's email, sent on a variant spelling of the API path, links
+  nobody.
+
+### Not yet verified live
+
+- `teardown.sh` against a live instance, including the restore of the provider application and
+  channel. It has been run against a local stub of the Table API.
+- `--auth password` with these scripts, including setting the password by an update after the
+  create (the prototype measured password sign-in), and `--rotate`.
+- Whether the system property is still required on recent releases: the run above set it.
+- `sn_aia.viewer` and the AI Agent Studio reads: the instance has no AI Agent Studio.
+
+If a step fails, the script prints ServiceNow's error and stops. Fix the cause and re-run.
+
+## Values to paste into Straiker
+
+In the Straiker console's ServiceNow onboarding form. The script prints these in the form's order;
+the text in brackets on each label is the field name.
+
+| Console field | Value |
+| --- | --- |
+| Instance URL `[instance_url]` | `https://<instance>.service-now.com`, as printed |
+| Sign-in method `[auth_method]` | **OAuth client credentials (recommended)**, or **Password** if you ran with `--auth password` |
+| Discover user name `[discover_username]` | `<discover>` |
+| Discover OAuth client ID `[discover_client_id]` | OAuth only: the Discover application's client ID |
+| Discover OAuth client secret `[discover_client_secret]` | OAuth only |
+| Discover password `[discover_password]` | Password only |
+| Allow Ascend to send test prompts to the Virtual Agent `[ascend_enabled]` | Tick it only if you ran with `--ascend` |
+| Ascend user name `[ascend_username]` | `<ascend>` |
+| Ascend OAuth client ID `[ascend_client_id]` | OAuth only |
+| Ascend OAuth client secret `[ascend_client_secret]` | OAuth only |
+| Ascend password `[ascend_password]` | Password only |
+| Ascend email `[ascend_email]` | `<ascend email>` |
+| Virtual Agent API token `[ascend_va_token]` | The token |
+
+Straiker then verifies the connection: it signs in as each user, reads one record from each
+Discover table (reporting each as ok, denied or unavailable), and, with Ascend, sends one
+Virtual Agent API request that sets a time zone and does not start a conversation.
+
+## Rotate or remove
+
+**Rotate:** re-run `setup.sh` with the same arguments plus `--rotate`. It sets a new password
+(`--auth password`) or a new client secret (`--auth oauth`) on each user that already exists, and
+a new Virtual Agent API token. ServiceNow keeps one value of each, so **the old ones stop working
+at once**: paste the new values on the ServiceNow integration's edit page in Straiker right away.
+To switch between `--auth oauth` and `--auth password`, re-run with the new `--auth` and
+`--rotate`, then delete the OAuth applications you no longer use.
+
+**Remove:** download `servicenow-teardown.sh` from the same release and verify it the same way.
+
+```bash
+./servicenow-teardown.sh --dry-run --instance https://<instance>.service-now.com --admin-user <admin>
+./servicenow-teardown.sh --instance https://<instance>.service-now.com --admin-user <admin>
+```
+
+It lists what it found and asks you to type `delete` (or pass `--yes`). Then, in order, it:
+
+1. Makes the Bot to Bot channel asynchronous again, if it was before setup.
+2. Clears the message auth of the VA Bot to Bot Provider Application, if it is setup's.
+3. Deletes the `message_auth` and `token_verification` records, so the token stops working.
+4. Deletes the two guard business rules (only after the token is gone).
+5. Deletes the Ascend OAuth application, the Ascend user's Virtual Agent account links
+   (`provider_user_map`) and channel profiles (`sys_cs_channel_user_profile`), and the Ascend user.
+6. Deletes the Discover OAuth application and the Discover user, which removes its role grants.
+
+Steps run in this order and teardown stops at the first one that fails, saying that nothing after
+it was changed; fix the cause and re-run it. So the guard rules are only deleted once the provider
+is cleared and the message auth and token are gone. Channel profiles are those linked to the Ascend
+user or whose channel user ID starts with `<ascend>-` (each Ascend session, and the console's
+verify request, use such an ID). It touches only records that carry setup's marker, and users that are web-service-only, named
+`Straiker Discover` or `Straiker Ascend`, and hold no role setup does not grant. Anything else is
+listed as kept, with the reason. It keeps Virtual Agent conversations and interactions, and the
+instance property `glide.oauth.inbound.client.credential.grant_type.enabled`, because other OAuth
+clients may rely on it; pass `--disable-client-credentials` to set it back to false. It cannot
+delete the optional [published topics ACL](#published-topics); it lists it for a security
+administrator to delete. Remove the integration in the Straiker console too.
+
+## Related
+
+- Straiker docs: https://docs.straiker.ai
+- ServiceNow: [OAuth inbound](https://www.servicenow.com/docs/r/platform-security/authentication/oauth-inbound.html),
+  [Client Credentials](https://docs.servicenow.com/bundle/xanadu-platform-security/page/integrate/authentication/concept/client-credentials.html).
