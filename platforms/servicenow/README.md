@@ -338,7 +338,7 @@ adopts an existing user that is not web-service-only and named as setup names it
 Download a pinned release, verify its checksum, then run. Never run a copy from `main`.
 
 ```bash
-VERSION=v0.1.0   # the latest release: https://github.com/straiker-ai/straiker-integrations/releases
+VERSION=v0.1.10  # the first release with ServiceNow; later ones: https://github.com/straiker-ai/straiker-integrations/releases
 BASE=https://github.com/straiker-ai/straiker-integrations/releases/download/$VERSION
 curl -fsSLO "$BASE/servicenow-setup.sh"
 curl -fsSLO "$BASE/SHA256SUMS"
