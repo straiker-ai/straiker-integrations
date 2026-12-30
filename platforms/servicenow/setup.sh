@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Straiker: connect a ServiceNow instance (Discover, and optionally 1-click Ascend on its Virtual Agent).
+# Straiker: connect a ServiceNow instance (Discover, and optionally 1-click Ascend on its Virtual
+# Agent and Defend monitoring of its Virtual Agent conversations).
 #
 # Creates or reuses the Straiker integration users on your instance through the REST Table API,
-# grants Discover read-only roles, and with --ascend sets up the Virtual Agent API so Straiker's
-# test user can chat with your Virtual Agent. Prints the values to paste into the Straiker
+# grants Discover read-only roles, with --ascend sets up the Virtual Agent API so Straiker's test
+# user can chat with your Virtual Agent, and with --monitor creates the read-only account Defend
+# reads Virtual Agent conversations with. Prints the values to paste into the Straiker
 # console. Nothing is sent to Straiker and nothing is written to disk.
 #
 # Run live with --auth oauth --ascend on a Brazil developer instance (December 2026). NOT YET
-# VERIFIED LIVE: --auth password and --rotate. See "Verified live" in the README.
+# VERIFIED LIVE: --auth password, --rotate and --monitor. See "Verified live" in the README.
 #
 # Docs: https://github.com/straiker-ai/straiker-integrations/tree/main/platforms/servicenow
 set -euo pipefail
@@ -21,6 +23,10 @@ readonly MARK='Created by Straiker setup.sh (straiker-integrations, platforms/se
 readonly DISCOVER_ROLES='snc_read_only one_extend_viewer sn_nowassist_admin.user'
 readonly AIA_ROLE='sn_aia.viewer'
 readonly REFUSED_ROLES='admin security_admin maint impersonator oauth_admin user_admin'
+# Defend monitoring. interaction_admin is refused on every other account (see check_effective_roles).
+readonly INTERACTION_ADMIN='interaction_admin'
+readonly MONITOR_LP_ROLE='straiker_monitor_reader'
+readonly MONITOR_ACL_DESCRIPTION='Straiker Defend: Virtual Agent conversations'
 readonly CC_PROP='glide.oauth.inbound.client.credential.grant_type.enabled'
 readonly VA_SCOPE='sn_va_as_service'
 readonly CHANNEL_NAME='Bot to Bot'
@@ -35,7 +41,8 @@ readonly LOOKUP_SHAPE='^locked_out=false^active=true'
 usage() {
   cat <<'EOF'
 Usage: setup.sh --instance URL --admin-user NAME [--auth oauth|password]
-                [--ascend --ascend-email EMAIL] [--discover-user NAME] [--ascend-user NAME]
+                [--ascend --ascend-email EMAIL] [--monitor [--monitor-least-privilege]]
+                [--discover-user NAME] [--ascend-user NAME] [--monitor-user NAME]
                 [--enable-client-credentials] [--rotate] [--dry-run] [--help]
 
 Grants Straiker access to one ServiceNow instance through the REST Table API. Run it as a user
@@ -54,8 +61,14 @@ the terminal; it is never an argument.
   --ascend-email EMAIL         Email of the Ascend user, unique on the instance. The Virtual
                                Agent API links conversations to the user by this email.
                                Required with --ascend.
+  --monitor                    Also create the account Defend reads Virtual Agent conversations
+                               with, after they happen (it never blocks a reply).
+  --monitor-least-privilege    With --monitor: instead of interaction_admin, grant the custom
+                               role straiker_monitor_reader once it exists, and print that role
+                               and the read ACLs a security administrator creates for it.
   --discover-user NAME         Discover user name (default: straiker_discover).
   --ascend-user NAME           Ascend user name (default: straiker_ascend).
+  --monitor-user NAME          Defend monitoring user name (default: straiker_monitor).
   --enable-client-credentials  With --auth oauth: set the instance-wide system property
                                glide.oauth.inbound.client.credential.grant_type.enabled to true.
                                Without this flag the script only tells you whether it is set.
@@ -75,6 +88,9 @@ What it does:
   Virtual Agent API message-auth token for the "VA Bot to Bot Provider", the "Bot to Bot"
   channel set to synchronous, and two business rules so the token can only ever chat as that
   user.
+  Defend monitoring (only with --monitor): a web-service-only user with snc_read_only and
+  interaction_admin, which it needs to read Virtual Agent messages. snc_read_only makes it
+  read-only.
 
 Output: the values to paste into Straiker, printed once to stdout. A re-run keeps existing
 credentials (and says "unchanged") unless you pass --rotate.
@@ -93,6 +109,9 @@ ASCEND=0
 ASCEND_EMAIL=""
 DISCOVER_USER="straiker_discover"
 ASCEND_USER="straiker_ascend"
+MONITOR=0
+MONITOR_LP=0
+MONITOR_USER="straiker_monitor"
 ENABLE_CC=0
 ROTATE=0
 DRY_RUN=0
@@ -114,6 +133,10 @@ while [[ $# -gt 0 ]]; do
     --discover-user=*) DISCOVER_USER="${1#*=}"; shift ;;
     --ascend-user) need_value "$@"; ASCEND_USER="$2"; shift 2 ;;
     --ascend-user=*) ASCEND_USER="${1#*=}"; shift ;;
+    --monitor) MONITOR=1; shift ;;
+    --monitor-least-privilege) MONITOR_LP=1; shift ;;
+    --monitor-user) need_value "$@"; MONITOR_USER="$2"; shift 2 ;;
+    --monitor-user=*) MONITOR_USER="${1#*=}"; shift ;;
     --enable-client-credentials) ENABLE_CC=1; shift ;;
     --rotate) ROTATE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -146,13 +169,18 @@ case "$AUTH" in
 esac
 [[ "$ENABLE_CC" == 0 || "$AUTH" == oauth ]] || die "--enable-client-credentials only applies to --auth oauth"
 
-for n in "$DISCOVER_USER" "$ASCEND_USER"; do
+for n in "$DISCOVER_USER" "$ASCEND_USER" "$MONITOR_USER"; do
   [[ "$n" =~ $NAME_RE ]] || die "invalid user name: $n (letters, digits, '.', '_' and '-', at most 40)"
   case "$(lower "$n")" in admin|administrator) die "refusing to use '$n': Straiker needs its own accounts, never an admin" ;; esac
 done
 [[ "$(lower "$DISCOVER_USER")" != "$(lower "$ASCEND_USER")" ]] || die "--discover-user and --ascend-user must differ"
-[[ -z "$ADMIN_USER" || "$(lower "$ADMIN_USER")" != "$(lower "$DISCOVER_USER")" && "$(lower "$ADMIN_USER")" != "$(lower "$ASCEND_USER")" ]] \
-  || die "--admin-user must not be one of the Straiker accounts"
+case "$(lower "$MONITOR_USER")" in
+  "$(lower "$DISCOVER_USER")"|"$(lower "$ASCEND_USER")") die "--monitor-user must differ from --discover-user and --ascend-user" ;;
+esac
+case " $(lower "$DISCOVER_USER") $(lower "$ASCEND_USER") $(lower "$MONITOR_USER") " in
+  *" $(lower "$ADMIN_USER") "*) [[ -z "$ADMIN_USER" ]] || die "--admin-user must not be one of the Straiker accounts" ;;
+esac
+[[ "$MONITOR_LP" == 0 || "$MONITOR" == 1 ]] || die "--monitor-least-privilege needs --monitor"
 
 if [[ "$ASCEND" == 1 ]]; then
   [[ -n "$ASCEND_EMAIL" ]] || die "--ascend needs --ascend-email (an address unique on the instance, for example straiker-ascend@<your domain>)"
@@ -404,14 +432,18 @@ fi
 
 # ── Preflight: the Straiker accounts and their OAuth applications (read-only) ─
 
-# check_user NAME EMAIL ALLOWED_ROLES: an existing user must be web-service-only, active, not
-# locked out, have the email given (Ascend), and hold no direct role setup would not grant.
-# Prints the user's sys_id, or nothing when it does not exist yet.
+# check_user NAME EMAIL ALLOWED_ROLES [LAST_NAME]: an existing user must be web-service-only, active,
+# not locked out, have the email given (Ascend), and hold no direct role setup would not grant. With
+# LAST_NAME (the Defend monitor), it must also be named "Straiker LAST_NAME", the shape teardown
+# removes. Prints the user's sys_id, or nothing when it does not exist yet.
 check_user() {
-  local name="$1" email="$2" allowed="$3 snc_internal" row uid r roles extra=""
-  row="$(one sys_user "user_name=$name" 'sys_id,active,locked_out,web_service_access_only,email')" || exit 1
+  local name="$1" email="$2" allowed="$3 snc_internal" last="${4:-}" row uid r roles extra=""
+  row="$(one sys_user "user_name=$name" 'sys_id,active,locked_out,web_service_access_only,email,first_name,last_name')" || exit 1
   [[ -n "$row" ]] || return 0
   uid="$(jf "$row" sys_id)"
+  if [[ -n "$last" && ( "$(jf "$row" first_name)" != Straiker || "$(jf "$row" last_name)" != "$last" ) ]]; then
+    die "user '$name' exists but is not named 'Straiker $last', so teardown would not remove it. Rename it to 'Straiker $last', or choose another name"
+  fi
   [[ "$(jf "$row" web_service_access_only)" == true ]] \
     || die "user '$name' exists and is not web-service-only. Setup does not adopt an interactive account: choose another name or remove it"
   [[ "$(jf "$row" active)" == true && "$(jf "$row" locked_out)" != true ]] \
@@ -442,11 +474,56 @@ check_app() {
 DISCOVER_ID="$(check_user "$DISCOVER_USER" "" "$DISCOVER_ROLES $AIA_ROLE")"
 ASCEND_ID=""
 [[ "$ASCEND" == 0 ]] || ASCEND_ID="$(check_user "$ASCEND_USER" "$ASCEND_EMAIL" "")"
+# Defend monitoring: an existing monitor user (for example one a prototype made) is reused like
+# the others. In least-privilege mode it may not hold interaction_admin.
+MONITOR_ALLOWED="snc_read_only $INTERACTION_ADMIN $MONITOR_LP_ROLE"
+[[ "$MONITOR_LP" == 0 ]] || MONITOR_ALLOWED="snc_read_only $MONITOR_LP_ROLE"
+MONITOR_ID=""
+[[ "$MONITOR" == 0 ]] || MONITOR_ID="$(check_user "$MONITOR_USER" "" "$MONITOR_ALLOWED" Monitor)"
 DISCOVER_APP_ROW=""
 ASCEND_APP_ROW=""
+MONITOR_APP_ROW=""
 if [[ "$AUTH" == oauth ]]; then
   DISCOVER_APP_ROW="$(check_app "$DISCOVER_USER" Discover "$DISCOVER_ID")"
   [[ "$ASCEND" == 0 ]] || ASCEND_APP_ROW="$(check_app "$ASCEND_USER" Ascend "$ASCEND_ID")"
+  [[ "$MONITOR" == 0 ]] || MONITOR_APP_ROW="$(check_app "$MONITOR_USER" Monitor "$MONITOR_ID")"
+fi
+
+MONITOR_LP_ROLE_FOUND=0
+MONITOR_LP_ACLS=""
+if [[ "$MONITOR" == 1 && "$OFFLINE" == 0 ]]; then
+  if [[ "$MONITOR_LP" == 0 ]]; then
+    [[ -n "$(one sys_user_role "name=$INTERACTION_ADMIN" 'sys_id')" ]] \
+      || die "role $INTERACTION_ADMIN does not exist on this instance, so the monitor could not read Virtual Agent messages. Use --monitor-least-privilege"
+  else
+    [[ -z "$(one sys_user_role "name=$MONITOR_LP_ROLE" 'sys_id')" ]] || MONITOR_LP_ROLE_FOUND=1
+    if [[ "$MONITOR_LP_ROLE_FOUND" == 1 ]]; then
+      # Whatever the custom role contains, directly or through other roles, the monitor would get.
+      # Setup grants it only when that is no admin role and not interaction_admin.
+      lp_seen=" $MONITOR_LP_ROLE "
+      lp_todo="$MONITOR_LP_ROLE"
+      while [[ -n "$lp_todo" ]]; do
+        lp_next=""
+        for c in $lp_todo; do
+          for r in $(rows sys_user_role_contains "role.name=$c" 'contains.name' 200 | jq -r '.[]["contains.name"] // empty' | sort -u); do
+            if has_word "$REFUSED_ROLES $INTERACTION_ADMIN" "$r"; then
+              die "role $MONITOR_LP_ROLE contains $r (through $c), which the monitor would then hold. Remove $r from it, then re-run"
+            fi
+            has_word "$lp_seen" "$r" || { lp_seen="$lp_seen$r "; lp_next="$lp_next $r"; }
+          done
+        done
+        lp_todo="$lp_next"
+      done
+    fi
+    # The read ACLs a security administrator mirrors for the custom role. Optional: when the admin
+    # cannot read them, the printed advice says how to find them by hand.
+    api GET "/api/now/table/sys_security_acl" "" -G \
+      --data-urlencode 'sysparm_query=nameSTARTSWITHsys_cs_conversation^ORnameSTARTSWITHsys_cs_message^operation.name=read^active=true' \
+      --data-urlencode 'sysparm_fields=name' --data-urlencode 'sysparm_limit=500' --data-urlencode 'sysparm_exclude_reference_link=true'
+    if [[ "$API_CODE" == 2?? ]]; then
+      MONITOR_LP_ACLS="$(printf '%s' "$API_BODY" | jq -r '[.result[]?.name // empty | select(test("^sys_cs_(conversation|message)([.]|$)"))] | unique | join(" ")' 2>/dev/null || true)"
+    fi
+  fi
 fi
 
 # ── Credentials minted so far, for the exit report ───────────────────────────
@@ -464,6 +541,9 @@ ASCEND_CLIENT_ID=""
 ASCEND_SECRET=""
 ASCEND_PW=""
 VA_TOKEN=""
+MONITOR_CLIENT_ID=""
+MONITOR_SECRET=""
+MONITOR_PW=""
 
 minted_value() {
   case "$1" in
@@ -472,6 +552,8 @@ minted_value() {
     ascend_client_secret) printf '%s' "$ASCEND_SECRET" ;;
     ascend_password) printf '%s' "$ASCEND_PW" ;;
     ascend_va_token) printf '%s' "$VA_TOKEN" ;;
+    defend_client_secret) printf '%s' "$MONITOR_SECRET" ;;
+    defend_password) printf '%s' "$MONITOR_PW" ;;
   esac
 }
 
@@ -485,6 +567,7 @@ on_exit() {
     printf 're-run setup with --rotate to mint new ones.\n'
     [[ -z "$DISCOVER_CLIENT_ID" ]] || printf 'discover_client_id\n  %s\n' "$DISCOVER_CLIENT_ID"
     [[ -z "$ASCEND_CLIENT_ID" ]] || printf 'ascend_client_id\n  %s\n' "$ASCEND_CLIENT_ID"
+    [[ -z "$MONITOR_CLIENT_ID" ]] || printf 'defend_client_id\n  %s\n' "$MONITOR_CLIENT_ID"
     for k in $MINTED_KEYS; do printf '%s\n  %s\n' "$k" "$(minted_value "$k")"; done
     if [[ -n "$PENDING_KEY" ]]; then
       printf 'Not known whether this one was set: %s. Re-run setup with --rotate to set a new one.\n' "$PENDING_KEY"
@@ -519,13 +602,16 @@ create_user() {
   [[ "$DRY_RUN" == 0 ]] || W_ID="<sys_id of $1>"
 }
 
-# check_effective_roles UID NAME: after the grants and before any credential, stops if any role
-# (inherited too) is an admin role.
+# check_effective_roles UID NAME [ALLOWED]: after the grants and before any credential, stops if any
+# role (inherited too) is an admin role. interaction_admin is refused too, unless ALLOWED names it
+# (the Defend monitor only).
 check_effective_roles() {
-  local uid="$1" name="$2" all r bad=""
+  local uid="$1" name="$2" allow="${3:-}" all r bad=""
   [[ "$DRY_RUN" == 0 ]] || return 0
   all="$(rows sys_user_has_role "user=$uid" 'role.name' 1000 | jq -r '.[]["role.name"] // empty' | sort -u | tr '\n' ' ')"
-  for r in $all; do has_word "$REFUSED_ROLES" "$r" && bad="$bad $r"; done
+  for r in $all; do
+    if has_word "$REFUSED_ROLES $INTERACTION_ADMIN" "$r" && ! has_word "$allow" "$r"; then bad="$bad $r"; fi
+  done
   [[ -z "$bad" ]] || die "user '$name' ends up with admin roles:$bad. Remove them; Straiker refuses such an account. No credential was created"
   log "  effective roles of $name: ${all% }"
 }
@@ -655,6 +741,36 @@ if [[ "$ASCEND" == 1 ]]; then
   fi
   note "no roles granted: it chats as an ordinary signed-in user (snc_internal only)"
   check_effective_roles "$ASCEND_ID" "$ASCEND_USER"
+fi
+
+MONITOR_NEW=0
+MONITOR_LP_PENDING=0
+if [[ "$MONITOR" == 1 ]]; then
+  section "Defend monitoring user '$MONITOR_USER'"
+  note "Reads Virtual Agent conversations and messages after they happen. It never chats and never blocks."
+  if [[ -n "$MONITOR_ID" ]]; then
+    note "reusing user '$MONITOR_USER' ($MONITOR_ID)"
+  else
+    create_user "$MONITOR_USER" "Monitor" ""
+    MONITOR_ID="$W_ID"; MONITOR_NEW=1
+  fi
+  grant_role "$MONITOR_ID" "$MONITOR_USER" snc_read_only "$MONITOR_NEW"
+  if [[ "$MONITOR_LP" == 0 ]]; then
+    note "$INTERACTION_ADMIN: the read ACLs on sys_cs_message let only a message's creator, the"
+    note "conversation's members and $INTERACTION_ADMIN read it; any other reader gets no messages."
+    note "snc_read_only keeps it from changing anything."
+    grant_role "$MONITOR_ID" "$MONITOR_USER" "$INTERACTION_ADMIN" "$MONITOR_NEW"
+    check_effective_roles "$MONITOR_ID" "$MONITOR_USER" "$INTERACTION_ADMIN"
+  else
+    if [[ "$OFFLINE" == 1 || "$MONITOR_LP_ROLE_FOUND" == 1 ]]; then
+      grant_role "$MONITOR_ID" "$MONITOR_USER" "$MONITOR_LP_ROLE" "$MONITOR_NEW"
+    else
+      note "role $MONITOR_LP_ROLE does not exist yet: a security administrator creates it and its read"
+      note "ACLs (printed at the end). Re-run setup then, and it grants the role."
+      MONITOR_LP_PENDING=1
+    fi
+    check_effective_roles "$MONITOR_ID" "$MONITOR_USER"
+  fi
 fi
 
 # ── Credentials ──────────────────────────────────────────────────────────────
@@ -788,6 +904,52 @@ EOF
   fi
 fi
 
+if [[ "$MONITOR" == 1 ]]; then
+  section "Defend monitoring sign-in"
+  if [[ "$AUTH" == oauth ]]; then
+    ensure_oauth "$MONITOR_ID" "$MONITOR_USER" "Monitor" "$MONITOR_APP_ROW" defend_client_secret
+    MONITOR_CLIENT_ID="$O_CLIENT_ID"; MONITOR_SECRET="$O_SECRET"
+  else
+    ensure_password "$MONITOR_ID" "$MONITOR_USER" "$MONITOR_NEW" defend_password MONITOR_PW
+  fi
+fi
+
+# monitor_lp_text: what a security administrator creates for --monitor-least-privilege.
+monitor_lp_text() {
+  local a
+  printf '\nDefend least privilege, for a security administrator (ACLs need an elevated security_admin\n'
+  printf 'session, so setup does not create them). Until they exist, Straiker reports that sys_cs_message\n'
+  printf 'records exist but none are readable.\n'
+  printf '  1. Role %s, with no contained roles and Elevated privilege cleared.\n' "$MONITOR_LP_ROLE"
+  printf '  2. For each read ACL below, a new ACL with the same Name, Type record, Operation read,\n'
+  printf '     Decision type Allow If, Requires role %s, and the Description\n' "$MONITOR_LP_ROLE"
+  printf '     "%s" (teardown lists ACLs with it):\n' "$MONITOR_ACL_DESCRIPTION"
+  if [[ -n "$MONITOR_LP_ACLS" ]]; then
+    printf '       read ACLs found on this instance:\n'
+    for a in $MONITOR_LP_ACLS; do
+      if [[ "$a" == sys_cs_message ]]; then
+        printf '         %s   (the one that hides messages from other readers: required)\n' "$a"
+      else
+        printf '         %s\n' "$a"
+      fi
+    done
+  else
+    printf '       sys_cs_message (the record ACL that hides messages from other readers: required),\n'
+    printf '       sys_cs_conversation, and each read ACL on their fields, such as sys_cs_message.* or\n'
+    printf '       sys_cs_message.payload. Find them under System Security > Access Control (ACL):\n'
+    printf '       Name starts with sys_cs_, Operation read.\n'
+  fi
+  printf '     Use only ACL names the instance already has. ServiceNow checks the most specific ACL name\n'
+  printf '     that matches a field, so a new, more specific one (sys_cs_message.payload where only\n'
+  printf '     sys_cs_message.* exists) would hide that field from everyone who lacks the role.\n'
+  if [[ "$MONITOR_LP_PENDING" == 1 || "$DRY_RUN" == 1 ]]; then
+    printf '  3. Re-run setup.sh with the same arguments; it grants %s to %s%s.\n' "$MONITOR_LP_ROLE" "$MONITOR_USER" \
+      "$([[ "$MONITOR_ID" =~ $SYSID_RE ]] && printf ' (sys_id %s)' "$MONITOR_ID")"
+  else
+    printf '  3. Done by setup: %s holds %s.\n' "$MONITOR_USER" "$MONITOR_LP_ROLE"
+  fi
+}
+
 # ── Instance property for the client-credentials grant ──────────────────────
 
 CC_NOTE=""
@@ -818,6 +980,7 @@ fi
 # ── Output ───────────────────────────────────────────────────────────────────
 
 if [[ "$DRY_RUN" == 1 ]]; then
+  [[ "$MONITOR_LP" == 0 ]] || monitor_lp_text
   printf '\nDry run complete: nothing was changed and no credential was created.\n'
   printf 'Re-run without --dry-run to apply, then paste the printed values into Straiker.\n'
   exit 0
@@ -856,12 +1019,22 @@ show_secret() { # VALUE (empty: unchanged)
     printf 'Ascend email  [ascend_email]\n  %s\n' "$ASCEND_EMAIL"
     printf 'Virtual Agent API token  [ascend_va_token]\n'; show_secret "$VA_TOKEN"
   fi
+  if [[ "$MONITOR" == 1 ]]; then
+    printf 'Monitor Virtual Agent conversations with Straiker Defend  [defend_enabled]\n  tick it\n'
+    printf 'Defend user name  [defend_username]\n  %s\n' "$MONITOR_USER"
+    if [[ "$AUTH" == oauth ]]; then
+      printf 'Defend OAuth client ID  [defend_client_id]\n  %s\n' "$MONITOR_CLIENT_ID"
+      printf 'Defend OAuth client secret  [defend_client_secret]\n'; show_secret "$MONITOR_SECRET"
+    else
+      printf 'Defend password  [defend_password]\n'; show_secret "$MONITOR_PW"
+    fi
+  fi
   printf '=========================================================================\n'
   printf 'Credentials are shown once and were not saved anywhere. Copy them now.\n'
   if [[ "$ROTATE" == 1 ]]; then
     printf 'Rotated credentials replaced the old ones, which no longer work: update Straiker now.\n'
   fi
-  if [[ "$AUTH" == password && ( -z "$DISCOVER_PW" || "$ASCEND" == 1 && -z "$ASCEND_PW" ) ]]; then
+  if [[ "$AUTH" == password && ( -z "$DISCOVER_PW" || "$ASCEND" == 1 && -z "$ASCEND_PW" || "$MONITOR" == 1 && -z "$MONITOR_PW" ) ]]; then
     printf 'An existing user kept its password. If Straiker does not hold it (for example you switched\n'
     printf 'from --auth oauth), re-run with --rotate.\n'
   fi
@@ -875,6 +1048,7 @@ show_secret() { # VALUE (empty: unchanged)
   printf '\nOptional, for a security administrator: Discover reads published Virtual Agent topics\n'
   printf '(sys_cs_topic). If Straiker reports that table as denied, add the read ACL described in the\n'
   printf 'README section "Published topics", for user %s (sys_id %s).\n' "$DISCOVER_USER" "$DISCOVER_ID"
+  [[ "$MONITOR_LP" == 0 ]] || monitor_lp_text
 }
 OUTPUT_DONE=1
-DISCOVER_SECRET=""; DISCOVER_PW=""; ASCEND_SECRET=""; ASCEND_PW=""; VA_TOKEN=""
+DISCOVER_SECRET=""; DISCOVER_PW=""; ASCEND_SECRET=""; ASCEND_PW=""; VA_TOKEN=""; MONITOR_SECRET=""; MONITOR_PW=""

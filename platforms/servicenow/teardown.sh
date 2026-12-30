@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Straiker: remove what setup.sh created on a ServiceNow instance.
 #
-# Finds the Straiker users, their OAuth applications, and (with Ascend) the Virtual Agent API
-# message auth, token and guard business rules setup made, lists them, and after you confirm
-# deletes them and restores the Virtual Agent API settings setup changed. Records setup did not
-# create (no setup marker, or not shaped the way setup makes them) are never touched.
+# Finds the Straiker users (Discover, Ascend, Defend monitoring), their OAuth applications, and
+# (with Ascend) the Virtual Agent API message auth, token and guard business rules setup made,
+# lists them, and after you confirm deletes them and restores the Virtual Agent API settings setup
+# changed. Records setup did not create (no setup marker, or not shaped the way setup makes them)
+# are never touched.
 #
 # NOT YET VERIFIED LIVE as a script. See "Not yet verified live" in the README.
 #
@@ -16,6 +17,9 @@ readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$'
 readonly SYSID_RE='^[0-9a-f]{32}$'
 readonly MARK='Created by Straiker setup.sh (straiker-integrations, platforms/servicenow).'
 readonly DISCOVER_ROLES='snc_read_only one_extend_viewer sn_nowassist_admin.user sn_aia.viewer'
+readonly MONITOR_ROLES='snc_read_only interaction_admin straiker_monitor_reader'
+readonly MONITOR_LP_ROLE='straiker_monitor_reader'
+readonly MONITOR_ACL_DESCRIPTION='Straiker Defend: Virtual Agent conversations'
 readonly CC_PROP='glide.oauth.inbound.client.credential.grant_type.enabled'
 readonly CHANNEL_NAME='Bot to Bot'
 readonly PROVIDER_APP_NAME='VA Bot to Bot Provider Application'
@@ -27,7 +31,7 @@ readonly TOPIC_ACL_DESCRIPTION='Straiker Discover: published Virtual Agent topic
 usage() {
   cat <<'EOF'
 Usage: teardown.sh --instance URL --admin-user NAME [--discover-user NAME] [--ascend-user NAME]
-                   [--disable-client-credentials] [--yes] [--dry-run] [--help]
+                   [--monitor-user NAME] [--disable-client-credentials] [--yes] [--dry-run] [--help]
 
 Removes what setup.sh created on one ServiceNow instance. Run it as a user with the admin role.
 The admin password is read from SERVICENOW_ADMIN_PASSWORD, or asked for on the terminal.
@@ -36,17 +40,19 @@ The admin password is read from SERVICENOW_ADMIN_PASSWORD, or asked for on the t
   --admin-user NAME             Admin user (default: $SERVICENOW_ADMIN_USER). Required.
   --discover-user NAME          Discover user name (default: straiker_discover).
   --ascend-user NAME            Ascend user name (default: straiker_ascend).
+  --monitor-user NAME           Defend monitoring user name (default: straiker_monitor).
   --disable-client-credentials  Also set glide.oauth.inbound.client.credential.grant_type.enabled
                                 back to false. It is instance-wide, so by default it is kept:
                                 other OAuth clients may rely on it.
   --yes                         Do not ask for confirmation.
   --dry-run                     Print what would be removed; change nothing.
   -h, --help                    Show this help.
-  --auth, --ascend, --ascend-email, --rotate and --enable-client-credentials are accepted, so
-  setup.sh's arguments can be reused, and ignored.
+  --auth, --ascend, --ascend-email, --monitor, --monitor-least-privilege, --rotate and
+  --enable-client-credentials are accepted, so setup.sh's arguments can be reused, and ignored.
 
 Straiker stops working for this connection at once. Remove the integration in the Straiker
-console too. Virtual Agent conversations and interactions Ascend made are kept.
+console too. Virtual Agent conversations and interactions Ascend made are kept, and so is every
+conversation the Defend monitor read.
 EOF
 }
 
@@ -58,6 +64,7 @@ INSTANCE_ARG=""
 ADMIN_USER="${SERVICENOW_ADMIN_USER:-}"
 DISCOVER_USER="straiker_discover"
 ASCEND_USER="straiker_ascend"
+MONITOR_USER="straiker_monitor"
 DISABLE_CC=0
 YES=0
 DRY_RUN=0
@@ -74,9 +81,11 @@ while [[ $# -gt 0 ]]; do
     --discover-user=*) DISCOVER_USER="${1#*=}"; shift ;;
     --ascend-user) need_value "$@"; ASCEND_USER="$2"; shift 2 ;;
     --ascend-user=*) ASCEND_USER="${1#*=}"; shift ;;
+    --monitor-user) need_value "$@"; MONITOR_USER="$2"; shift 2 ;;
+    --monitor-user=*) MONITOR_USER="${1#*=}"; shift ;;
     --disable-client-credentials) DISABLE_CC=1; shift ;;
     --auth|--ascend-email) need_value "$@"; shift 2 ;;
-    --auth=*|--ascend-email=*|--ascend|--rotate|--enable-client-credentials) shift ;;
+    --auth=*|--ascend-email=*|--ascend|--monitor|--monitor-least-privilege|--rotate|--enable-client-credentials) shift ;;
     --yes|-y) YES=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --admin-password*|--password*) die "the admin password is never an argument; set SERVICENOW_ADMIN_PASSWORD or type it when asked" ;;
@@ -98,12 +107,12 @@ norm_instance() {
 [[ -n "$INSTANCE_ARG" ]] || die "--instance is required (try --help)"
 INSTANCE="$(norm_instance "$INSTANCE_ARG")"
 [[ "$INSTANCE" =~ $HOST_RE ]] || die "not a ServiceNow instance URL: $INSTANCE_ARG"
-for n in "$DISCOVER_USER" "$ASCEND_USER"; do
+for n in "$DISCOVER_USER" "$ASCEND_USER" "$MONITOR_USER"; do
   [[ "$n" =~ $NAME_RE ]] || die "invalid user name: $n"
   case "$(lower "$n")" in admin|administrator) die "refusing to remove '$n'" ;; esac
 done
 [[ -n "$ADMIN_USER" ]] || die "--admin-user is required (or set SERVICENOW_ADMIN_USER)"
-case " $(lower "$DISCOVER_USER") $(lower "$ASCEND_USER") " in
+case " $(lower "$DISCOVER_USER") $(lower "$ASCEND_USER") $(lower "$MONITOR_USER") " in
   *" $(lower "$ADMIN_USER") "*) die "--admin-user must not be one of the Straiker accounts" ;;
 esac
 
@@ -292,6 +301,9 @@ if [[ -n "$USER_ID" ]]; then
   plan DELETE sys_user "$USER_ID" "" "delete user $ASCEND_USER"
 fi
 
+user_plan "$MONITOR_USER" "Monitor" "$MONITOR_ROLES"
+[[ -z "$USER_ID" ]] || plan DELETE sys_user "$USER_ID" "" "delete Defend monitoring user $MONITOR_USER (and its role grants)"
+
 user_plan "$DISCOVER_USER" "Discover" "$DISCOVER_ROLES"
 DISCOVER_ID="$USER_ID"
 [[ -z "$DISCOVER_ID" ]] || plan DELETE sys_user "$DISCOVER_ID" "" "delete user $DISCOVER_USER (and its role grants)"
@@ -307,6 +319,9 @@ fi
 
 acl_rows="$(rows sys_security_acl "name=sys_cs_topic^description=$TOPIC_ACL_DESCRIPTION" sys_id 10)"
 ACL_IDS="$(printf '%s' "$acl_rows" | jq -r '[.[].sys_id] | join(", ")')"
+mon_acl_rows="$(rows sys_security_acl "description=$MONITOR_ACL_DESCRIPTION" 'sys_id,name' 100)"
+MON_ACLS="$(printf '%s' "$mon_acl_rows" | jq -r '[.[] | .name + " (" + .sys_id + ")"] | join(", ")')"
+MON_ROLE="$(jf "$(one sys_user_role "name=$MONITOR_LP_ROLE" 'sys_id')" sys_id)"
 
 # ── Confirm and run ──────────────────────────────────────────────────────────
 
@@ -325,6 +340,13 @@ fi
 if [[ -n "$ACL_IDS" ]]; then
   printf 'By hand, as a security administrator (teardown cannot delete ACLs): the sys_cs_topic read ACL\n'
   printf '"%s" (%s).\n' "$TOPIC_ACL_DESCRIPTION" "$ACL_IDS"
+fi
+if [[ -n "$MON_ACLS" ]]; then
+  printf 'By hand, as a security administrator: the Defend monitoring read ACLs "%s":\n' "$MONITOR_ACL_DESCRIPTION"
+  printf '%s.\n' "$MON_ACLS"
+fi
+if [[ -n "$MON_ROLE" ]]; then
+  printf 'By hand, after those ACLs: the role %s (%s), which a security administrator created.\n' "$MONITOR_LP_ROLE" "$MON_ROLE"
 fi
 [[ ${#P_ID[@]} -gt 0 && "$DRY_RUN" == 0 ]] || exit 0
 
