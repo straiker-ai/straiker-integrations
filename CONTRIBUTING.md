@@ -84,6 +84,7 @@ platforms/<platform>/
    bash -n platforms/<platform>/*.sh
    platforms/<platform>/setup.sh --help
    platforms/<platform>/setup.sh --dry-run <arguments>
+   tests/<platform>/run.sh                       # if the platform has tests (CI runs them too)
    pwsh -c 'Invoke-ScriptAnalyzer -Path platforms/<platform>/setup.ps1'   # if any
    ```
 

@@ -392,8 +392,9 @@ On a ServiceNow Brazil (patch 2m) developer instance with Virtual Agent API 4.4.
 
 ### Not yet verified live
 
-- These, run only against a local fake of the Table API (including a failure at a step followed
-  by a re-run): the application and update-set check, the Ascend session user and `email=`
+- These, run only against the fake Table API in [`tests/servicenow`](../../tests/servicenow)
+  (`tests/servicenow/run.sh`, which CI runs; it fails each write of setup and of teardown in turn,
+  then re-runs): the application and update-set check, the Ascend session user and `email=`
   anywhere in the guard rule, the order of the provider and channel changes in setup and teardown
   (teardown restores the channel before it deletes the token that records its prior setting),
   teardown keeping the guard rules while a token is kept, paging of account links, the version
