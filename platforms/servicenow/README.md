@@ -102,12 +102,15 @@ as `<ascend>`.
   (`email=…^locked_out=false^active=true`), and only during a Virtual Agent API request. It limits
   the result to the Ascend user's `sys_id`. ServiceNow routes many spellings of the API's path to
   it (measured: `/api/sn_va_as_service/v1/bot/integration`, `//api/…`, `/api;x=1/…`,
-  `/api/sn_va%5Fas_service/…`), so the rule decodes the request URI, lowercases it, drops
-  `;parameters` and repeated slashes, resolves `.` and `..` segments, and treats any path with a `/sn_va_as_service/` segment as a
-  Virtual Agent API request. The Batch API (`/api/now/batch`, `/api/now/v1/batch`), which can
+  `/api/sn_va%5Fas_service/…`), so the rule decodes the request URI, lowercases it and drops
+  repeated slashes. It drops `;parameters` both before and after decoding, and tests each result
+  both as sent and with `.` and `..` segments resolved, so a `..` that appears only after decoding
+  cannot hide the path. Any path with a `/sn_va_as_service/` segment counts as a Virtual Agent API
+  request. The Batch API (`/api/now/batch`, `/api/now/v1/batch`), which can
   carry Virtual Agent API calls inside it, counts too, as does any request signed in as
   `<ascend>`. If the request URI cannot be read or decoded, it limits the lookup anyway (fails
-  closed) and logs a warning. It matches an `email=` condition anywhere in the query, and also
+  closed). Its warnings start with `Straiker Ascend lookup guard:`; it logs one each time it limits
+  a lookup for another email. It matches an `email=` condition anywhere in the query, and also
   limits an email lookup that contains `^NQ` (an OR'd query that could widen it). Queries of any
   other shape, and work that runs without an HTTP request (such as scheduled jobs), are not
   touched. The rule was verified with Virtual Agent API 4.4.4 on a synchronous Bot to Bot channel,
@@ -117,54 +120,78 @@ as `<ascend>`.
   setup, before you enter the values in Straiker. **Re-check the guard before anyone switches the
   Bot to Bot channel to asynchronous**, and after a Virtual Agent API upgrade.
 - **VA API account links** aborts any `provider_user_map` insert or update made with Straiker's
-  message auth that points at a user other than `<ascend>`.
+  message auth that points at a user other than `<ascend>`, and logs
+  `Straiker Ascend link guard: refused an account link to <user name>; …`.
 
 <a id="re-check-the-guard"></a>
-**Re-check the guard.** The same negative check as under [Verified live](#verified-live): with the
-Virtual Agent API token, send requests that carry **another** user's email on several spellings
-of the API path, then confirm that no account link points at that user. The first pass sends the
-token alone, as someone who holds only the token would; the second also signs in as `<ascend>`,
-which checks the account lookup itself when the API requires authentication.
-`SET_USER_TIMEZONE` starts no conversation. Use an active test user with no admin role, other than
-`<ascend>`.
+**Re-check the guard.** The negative check under [Verified live](#verified-live), with each rule's
+warnings counted: with the Virtual Agent API token, send requests that carry **another** user's
+email on several spellings of the API path, then confirm that the lookup guard stopped them, not
+the link guard behind it. The first pass sends the token alone, as someone who holds only the
+token would; the second also signs in as `<ascend>`, which checks the account lookup itself when
+the API requires authentication. `SET_USER_TIMEZONE` starts no conversation. Each request uses a
+new `userId`, so an account link left by an earlier check cannot skip the lookup. Use an active
+test user with no admin role, other than `<ascend>`. The admin commands ask for the password. The
+warning texts are this release's: re-run this release's `setup.sh` first if the guard rules came
+from an earlier one (the output says `updated guard rule`).
 
 ```bash
 INSTANCE=https://<instance>.service-now.com
+ADMIN='<admin>'
 ASCEND='<ascend>'                   # straiker_ascend unless you passed --ascend-user
 OTHER_EMAIL='<email of another active test user>'
+OTHER_USER='<user name of that user>'
 read -rs VA_TOKEN                   # the Virtual Agent API token setup printed
 read -rs ASCEND_SECRET              # the Ascend OAuth client secret (letters and digits only)
 ASCEND_TOKEN="$(printf 'grant_type=client_credentials&client_id=%s&client_secret=%s' '<ascend client id>' "$ASCEND_SECRET" |
   curl -fsS -X POST "$INSTANCE/oauth_token.do" --data-binary @- | jq -r .access_token)"
 
+warnings() { # as the admin: the lookup guard's warnings so far, then the link guard's naming the other user
+  local q1 q2
+  q1="$(jq -rn '"messageSTARTSWITHStraiker Ascend lookup guard:" | @uri')"
+  q2="$(jq -rn --arg u "$OTHER_USER" '"messageSTARTSWITHStraiker Ascend link guard: refused an account link to \($u);" | @uri')"
+  curl -sS -u "$ADMIN" "$INSTANCE/api/now/stats/syslog?sysparm_count=true&sysparm_query=$q1" \
+    "$INSTANCE/api/now/stats/syslog?sysparm_count=true&sysparm_query=$q2" |
+    jq -r .result.stats.count | paste -sd ' ' - | sed 's/^/warnings (lookup guard, link guard for the other user): /'
+}
 check() { # $1: an extra curl header line, or empty
-  local p code
+  local p id code
   for p in /api/sn_va_as_service/bot/integration /api/sn_va_as_service/v1/bot/integration \
            //api/sn_va_as_service/bot/integration '/api;x=1/sn_va_as_service/bot/integration' \
            /api/sn_va%5Fas_service/bot/integration /api/x/../sn_va_as_service/bot/integration; do
-    code="$(jq -nc --arg u "$ASCEND-guard-check" --arg e "$OTHER_EMAIL" \
-        '{requestId: "straiker-guard-check", clientSessionId: "straiker-guard-check", userId: $u, emailId: $e,
+    id="$ASCEND-guard-$(date +%s)-$RANDOM"
+    code="$(jq -nc --arg u "$id" --arg e "$OTHER_EMAIL" \
+        '{requestId: $u, clientSessionId: $u, userId: $u, emailId: $e,
           timestamp: (now * 1000 | floor), action: "SET_USER_TIMEZONE", timezone: "UTC"}' |
       curl -sS --path-as-is -o /dev/null -w '%{http_code}' -X POST "$INSTANCE$p" -H 'Content-Type: application/json' \
         -K <(printf 'header = "token: %s"\n%s\n' "$VA_TOKEN" "$1") --data-binary @-)"
     printf '%s %s\n' "$code" "$p"
   done
 }
+warnings
 check ""                                                   # the token alone
+warnings
 check "header = \"Authorization: Bearer $ASCEND_TOKEN\""   # signed in as <ascend>
+warnings
 # With --auth password: check "header = \"Authorization: Basic <base64 of <ascend>:password>\""
 
-# As the admin (curl asks for the password): no account link may point at the other user.
-curl -sS -u '<admin>' -G "$INSTANCE/api/now/table/provider_user_map" \
+# As the admin: no account link may point at the other user.
+curl -sS -u "$ADMIN" -G "$INSTANCE/api/now/table/provider_user_map" \
   --data-urlencode "sysparm_query=user.email=$OTHER_EMAIL" --data-urlencode 'sysparm_fields=sys_id,sys_created_on' | jq .result
 unset VA_TOKEN ASCEND_SECRET ASCEND_TOKEN
 ```
 
-Whatever status each request returns, the check passes when the last command lists no link made
-during the check. For the requests the API accepted, the system log (System Logs > Warnings) shows
-`Straiker Ascend: refused a Virtual Agent API account link…`. If a link to the other user appears,
-run `teardown.sh` at once and tell Straiker. The `userId` starts with `<ascend>-`, so teardown
-removes the channel profiles these requests leave.
+Whatever status each request returns, compare the `warnings` lines before and after each pass:
+
+- **Fail:** the link guard's count for the other user went up, or the last command lists a link
+  made during the check. Either one means the lookup guard let a lookup find the other user. Run
+  `teardown.sh` at once and tell Straiker.
+- **Pass:** neither of those, and in each pass the lookup guard's count went up by at least the
+  number of requests the API accepted (2xx). If it went up by less, some accepted requests never
+  reached the account lookup and checked nothing; tell Straiker.
+
+The `userId`s start with `<ascend>-`, so teardown removes the channel profiles these requests
+leave.
 
 Setup refuses to reuse a token, message auth or business rule with these names that it did not
 create (it marks its records in their description). A re-run updates a guard rule setup made when
@@ -399,8 +426,11 @@ On a ServiceNow Brazil (patch 2m) developer instance with Virtual Agent API 4.4.
   (teardown restores the channel before it deletes the token that records its prior setting),
   teardown keeping the guard rules while a token is kept, paging of account links, the version
   refusal, the name check on existing Discover and Ascend users, the Ascend effective-role check,
-  the least-privilege monitor check, and teardown's listing of leftovers. The rule's URI handling,
-  including `.` and `..` segments, was run in Node against the rule's own script.
+  the least-privilege monitor check, and teardown's listing of leftovers. The lookup rule's URI
+  handling (including `.` and `..` segments and dropping `;parameters` before or after decoding)
+  and each rule's warning were run in Node against the rules' own scripts.
+- The [guard re-check](#re-check-the-guard)'s warning counts: the rules' warning texts changed
+  after the live run, and how many warnings one accepted request logs was not measured.
 - `--auth password` with these scripts, including setting the password by an update after the
   create (the prototype measured password sign-in), and `--rotate`.
 - Whether the system property is still required on recent releases: the run above set it.

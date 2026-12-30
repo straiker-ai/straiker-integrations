@@ -204,14 +204,17 @@ check "teardown lists setup's OAuth applications under other names" out_has "OAu
 
 # ── The guard rule itself ────────────────────────────────────────────────────
 ASCEND_ID=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-{
-  printf 'MARK=marker; ASCEND_ID=%s; ASCEND_USER=straiker_ascend; ASCEND_EMAIL=ascend@example.com\n' "$ASCEND_ID"
-  printf 'LOOKUP_SHAPE="^locked_out=false^active=true"; VA_VERIFIED_VERSION=4.4.4\n'
-  sed -n "/IFS= read -r -d '' lookup_script <<EOF/,/^EOF\$/p" "$SCRIPTS/setup.sh"
-  printf 'printf "%%s" "$lookup_script"\n'
-} >"$WORK/render.sh"
-"$BASH_BIN" "$WORK/render.sh" >"$WORK/rule.js"
-node "$HERE/guard_test.js" "$WORK/rule.js" "$ASCEND_ID" || FAILS=$((FAILS + 1))
+MA_ID=dddddddddddddddddddddddddddddddd
+for rule in lookup link; do
+  {
+    printf 'MARK=marker; ASCEND_ID=%s; MA_ID=%s; ASCEND_USER=straiker_ascend; ASCEND_EMAIL=ascend@example.com\n' "$ASCEND_ID" "$MA_ID"
+    printf 'LOOKUP_SHAPE="^locked_out=false^active=true"; VA_VERIFIED_VERSION=4.4.4\n'
+    sed -n "/IFS= read -r -d '' ${rule}_script <<EOF/,/^EOF\$/p" "$SCRIPTS/setup.sh"
+    printf 'printf "%%s" "$%s_script"\n' "$rule"
+  } >"$WORK/render-$rule.sh"
+  "$BASH_BIN" "$WORK/render-$rule.sh" >"$WORK/$rule.js"
+done
+node "$HERE/guard_test.js" "$WORK/lookup.js" "$WORK/link.js" "$ASCEND_ID" "$MA_ID" || FAILS=$((FAILS + 1))
 
 printf '\n%s\n' "$([[ $FAILS == 0 ]] && echo 'all passed' || echo "$FAILS FAILED")"
 exit "$((FAILS > 0))"

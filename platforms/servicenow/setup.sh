@@ -920,28 +920,36 @@ if [[ "$ASCEND" == 1 ]]; then
     var tx = GlideTransaction.get();
     var req = tx ? tx.getRequest() : null;
     if (req && !covered) {
-      var uri = String(req.getRequestURI() || '');
-      for (var i = 0; i < 3; i++) {
-        var decoded = decodeURIComponent(uri);
-        if (decoded === uri) break;
-        uri = decoded;
+      var raw = String(req.getRequestURI() || '');
+      var hit = function (u) {
+        return /\/sn_va_as_service(\/|\$)/.test(u) || /^\/api\/now\/(v[0-9]+\/)?batch(\/|\$)/.test(u);
+      };
+      // ;params may be dropped before or after decoding, so both orders are tried, and each form is
+      // tested as sent and with its . and .. segments resolved: a decoded ;%2f.. must not hide the path.
+      var forms = [raw, raw.replace(/;[^\/]*/g, '')];
+      for (var f = 0; f < forms.length && !covered; f++) {
+        var uri = forms[f];
+        for (var i = 0; i < 3; i++) {
+          var decoded = decodeURIComponent(uri);
+          if (decoded === uri) break;
+          uri = decoded;
+        }
+        uri = uri.toLowerCase().replace(/\\\\/g, '/').replace(/;[^\/]*/g, '').replace(/\/{2,}/g, '/');
+        var segs = uri.split('/'), kept = [];
+        for (var j = 0; j < segs.length; j++) {
+          if (segs[j] === '.') continue;
+          if (segs[j] === '..') { if (kept.length > 1) kept.pop(); continue; }
+          kept.push(segs[j]);
+        }
+        covered = hit(uri) || hit(kept.join('/'));
       }
-      uri = uri.toLowerCase().replace(/\\\\/g, '/').replace(/;[^\/]*/g, '').replace(/\/{2,}/g, '/');
-      var segs = uri.split('/'), kept = [];
-      for (var j = 0; j < segs.length; j++) {
-        if (segs[j] === '.') continue;
-        if (segs[j] === '..') { if (kept.length > 1) kept.pop(); continue; }
-        kept.push(segs[j]);
-      }
-      uri = kept.join('/');
-      covered = /\/sn_va_as_service(\/|\$)/.test(uri) || /^\/api\/now\/(v[0-9]+\/)?batch(\/|\$)/.test(uri);
     }
   } catch (e) {
     covered = true;
-    gs.warn('Straiker Ascend: could not read or decode the request URI; limiting the account lookup to $ASCEND_USER');
+    gs.warn('Straiker Ascend lookup guard: could not read or decode the request URI; limiting the account lookup to $ASCEND_USER');
   }
   if (!covered) return;
-  if (q.indexOf('email=$ASCEND_EMAIL$LOOKUP_SHAPE') !== 0) gs.warn('Straiker Ascend: refused a Virtual Agent API account link to a user other than $ASCEND_USER');
+  if (q.indexOf('email=$ASCEND_EMAIL$LOOKUP_SHAPE') !== 0) gs.warn('Straiker Ascend lookup guard: limited an account lookup for another email to $ASCEND_USER');
   current.addQuery('sys_id', '$ASCEND_ID');
 })(current, previous);
 EOF
@@ -950,8 +958,10 @@ EOF
   // $MARK teardown.sh deletes it.
   // A Virtual Agent API account link made with Straiker's message auth may point only at the Straiker Ascend user.
   if (current.getValue('provider_auth') == '$MA_ID' && current.getValue('user') != '$ASCEND_ID') {
-    gs.warn('Straiker Ascend: refused a Virtual Agent API account link to a user other than $ASCEND_USER');
     current.setAbortAction(true);
+    // String(): a GlideElement is truthy even when empty.
+    var who = String(current.user.user_name) || current.getValue('user') || 'nobody';
+    gs.warn('Straiker Ascend link guard: refused an account link to ' + who + '; only $ASCEND_USER may be linked');
   }
 })(current, previous);
 EOF
