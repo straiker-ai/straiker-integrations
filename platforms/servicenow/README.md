@@ -17,7 +17,8 @@ instance, and printed once.
 | --- | --- |
 | Discover | Inventories the instance's AI: the Virtual Agent and its published topics, Now Assist skills, the generative AI models configured, and AI Agent Studio agents where that product is installed. Reads configuration only, never conversations. User: `straiker_discover`. Always created. |
 | Ascend | Sends red-team test prompts to the instance's **Virtual Agent** (classic topics, answered synchronously) through the Virtual Agent API, as a test user with no roles. User: `straiker_ascend`, created only with `--ascend`. AI Agent Studio agents and Now Assist answers are not tested yet: the Virtual Agent API serves them only asynchronously. |
-| Defend | Monitors the **Virtual Agent's conversations** after they happen: every 15 minutes it reads new conversations and their messages, rebuilds each user turn with the replies, and scores it. It reports what it finds and cannot block a reply (ServiceNow has no guardrail hook for the Virtual Agent). User: `straiker_monitor`, created only with `--monitor`. See [Defend monitoring](#defend-monitoring). |
+| Defend | Monitors the **Virtual Agent's conversations** after they happen: every 15 minutes it reads new conversations and their messages, rebuilds each user turn with the replies, and scores it. It reports what it finds and cannot block a reply (ServiceNow has no guardrail hook for the Virtual Agent's classic topics). User: `straiker_monitor`, created only with `--monitor`. See [Defend monitoring](#defend-monitoring). |
+| Defend guardrail | Checks the **AI agent and Now Assist** prompts and responses that ServiceNow AI Guardian evaluates, before they are used, so AI Guardian can **block** them. No user: ServiceNow calls Straiker. Separate script, `setup-guardrail.sh`. See [Block with AI Guardian](#block-with-ai-guardian). |
 
 Each product has its own user and its own credential, so the Discover credential can never chat
 with the Virtual Agent or read conversations, and the Defend credential can only read. The Ascend
@@ -473,6 +474,76 @@ conversation and one message. If `sys_cs_message` records exist but none are rea
 to grant `interaction_admin` or the custom read role (`setup.sh --monitor`); a message whose text
 comes back empty means a field ACL hid it.
 
+## Block with AI Guardian
+
+`setup-guardrail.sh` makes Straiker the custom guardrail of
+[AI Guardian](https://www.servicenow.com/docs/r/intelligent-experiences/configuring-byog.html),
+ServiceNow's check on generative AI. AI Guardian then sends each prompt and response it evaluates to
+Straiker, and blocks or logs what Straiker blocks. It is independent of `setup.sh`: run either first.
+
+| Covered | Not covered |
+| --- | --- |
+| AI Agent Studio agents' prompts and responses | Virtual Agent classic topics, which call no model. Use [Defend monitoring](#defend-monitoring) |
+| Now Assist (ServiceNow Otto) skills, and Now Assist in Virtual Agent | An AI agent's tool calls that AI Guardian does not evaluate |
+| MCP tool executions, when `mcp_guardian_check` is on | Who sent the text: ServiceNow does not pass the user to a guardrail |
+
+**You need:** an instance that offers guardrail service providers (Zurich or later, with a Now Assist
+or ServiceNow Otto application), a user with the `admin` role and a local password, and someone with
+`sn_nowassist_admin.nsa_admin` to choose the provider. Only one provider can be active, so Straiker
+replaces the current one.
+
+**In Straiker, first:** in **Defend > Agents**, add an agent for AI Guardian with the **Chat
+assistant** class and create a key for it. Give it a policy with the controls you want in **Block**
+mode. AI Guardian is told only about controls in Block mode; one in Detect mode is recorded in
+Straiker and the text goes through.
+
+```bash
+VERSION=<release>  # the first release that has setup-guardrail.sh, or later
+BASE=https://github.com/straiker-ai/straiker-integrations/releases/download/$VERSION
+curl -fsSLO "$BASE/servicenow.tar.gz"
+curl -fsSLO "$BASE/SHA256SUMS"
+grep ' servicenow.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+tar -xzf servicenow.tar.gz && cd servicenow
+
+read -rs SERVICENOW_ADMIN_PASSWORD && export SERVICENOW_ADMIN_PASSWORD
+read -rs STRAIKER_AGENT_KEY && export STRAIKER_AGENT_KEY
+
+./setup-guardrail.sh --dry-run --instance https://<instance>.service-now.com --admin-user <admin>
+./setup-guardrail.sh --instance https://<instance>.service-now.com --admin-user <admin> --verify
+
+unset SERVICENOW_ADMIN_PASSWORD STRAIKER_AGENT_KEY
+```
+
+Then follow the steps it prints to make Straiker the active provider. Until you do, ServiceNow does
+not call it.
+
+| Argument | Meaning |
+| --- | --- |
+| `--verify` | Runs one harmless question and two prompt injections through the installed guardrail, on the instance, with a temporary scheduled job it deletes. Uses no Now Assist prompt. Needs Prompt Injection and Jailbreak in Block mode on the agent's policy |
+| `--fail-closed`, `--fail-open` | What happens when Straiker gives no verdict: flag the text, or let it through with a warning in the system log (the default). A re-run with neither keeps what is installed |
+| `--rotate` | Replaces the stored agent key. ServiceNow uses the new one at once |
+| `--remove --yes` | Deletes the four records. Activate another provider first |
+| `--name NAME` | Names the guardrail. Default `Straiker Defend` |
+
+**What it creates**
+
+| Record | Where | Why |
+| --- | --- | --- |
+| Alias `Straiker Defend` | `sys_alias` | Ties the guardrail to its connection. Carries the marker re-runs and `--remove` look for |
+| Credential `Straiker Defend (AI Guardian)` | `sys_generative_ai_custom_header_api_key_credentials` | Holds the agent key, encrypted by ServiceNow |
+| Connection `Straiker Defend detect` | `http_connection` | `https://api.prod.straiker.ai/api/v3/detect` |
+| Custom guardian `Straiker Defend` | `sys_generative_ai_custom_guardian_transformer` | The two scripts in [`guardrail/`](guardrail/), which build the request and read the verdict |
+
+**What is sent to Straiker**, once Straiker is the active provider: the text AI Guardian evaluates,
+the instance name, AI Guardian's threshold setting and the text's length. Straiker scans up to 16,000
+characters of a text: a longer one is sent as its first and last parts, and is marked as cut.
+
+**Verified live** on a ServiceNow Brazil developer instance, December 2026: setup, a resumed setup, a
+re-run with no changes, `--fail-closed`, `--verify` (the instance called Straiker; both injections
+were flagged and the harmless question was not) and `--remove`. **Not yet verified live:** AI Guardian
+calling the guardrail and blocking, because that instance offers no guardrail providers; `--rotate`;
+and how ServiceNow treats a request to a guardrail that times out.
+
 ## Rotate or remove
 
 **Rotate:** re-run `setup.sh` with the same arguments plus `--rotate`. It sets a new password
@@ -524,6 +595,8 @@ delete the optional [published topics ACL](#published-topics), or the
 [least-privilege](#defend-monitoring) role and ACLs; it lists them for a security administrator to
 delete. Reading ACLs can need `security_admin`; if it cannot read them, teardown says so and goes
 on. Remove the integration in the Straiker console too.
+
+Teardown does not touch the AI Guardian guardrail: `setup-guardrail.sh --remove --yes` does.
 
 ## Related
 
