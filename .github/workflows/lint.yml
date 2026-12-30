@@ -27,6 +27,20 @@ jobs:
           shellcheck --version
           git ls-files -z '*.sh' | xargs -0 -r shellcheck --severity=warning
 
+  # Runs platforms/servicenow/setup.sh and teardown.sh against an in-memory fake of the Table API
+  # (including a failure at every write, then a re-run) and the Ascend guard rule against stub
+  # objects. Nothing reaches ServiceNow. Needs curl, jq, python3 and node, all on the runner image.
+  servicenow-tests:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tests/servicenow/run.sh
+        run: tests/servicenow/run.sh
+
   powershell:
     runs-on: ubuntu-24.04
     permissions:

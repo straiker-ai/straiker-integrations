@@ -50,6 +50,23 @@ Every script or template must:
 7. **Pass linting:** `shellcheck` for `*.sh` (clean at the default level for new scripts; CI fails
    on warnings and errors), `PSScriptAnalyzer` for `*.ps1` (CI fails on errors). Bash scripts use
    `set -euo pipefail` and should run on bash 3.2 (the macOS default).
+8. **Survive a failure at any step.** A run that stops partway and is then re-run, as its error
+   message says, must finish correctly. Order the steps for it: never delete a record that holds a
+   value you restore later (an original setting, say) before you restore it.
+9. **Never adopt what it did not create.** Reuse an existing user, role or application only when it
+   has exactly the shape the script creates (name, type, roles); otherwise stop and say why, before
+   the first change. Teardown removes only records with the script's marker or shape, and lists any
+   it finds but leaves.
+10. **Fail closed.** Where a safeguard was verified only on certain product versions, refuse other
+    versions unless the admin passes an explicit flag, and document the check to run after. Where an
+    identity must hold nothing more than it is given, check its effective permissions (inherited
+    through groups or roles too), not only direct grants. A re-run that leaves out a flag must never
+    grant more than the first run did. A guard that matches request paths normalises them first
+    (decoding, case, repeated slashes, `.` and `..` segments).
+11. **Claim only what was run.** The README separates what was verified against a real account from
+    what ran only against a fake, or not at all. A platform with `tests/<platform>/run.sh` keeps it
+    passing; CI runs it, and it should fail each write in turn and re-run, as
+    [`tests/servicenow`](tests/servicenow) does.
 
 Assets imported verbatim from a previously hosted copy are marked as such in their README and are
 not edited in the import change; fixes follow as separate changes.
@@ -84,6 +101,7 @@ platforms/<platform>/
    bash -n platforms/<platform>/*.sh
    platforms/<platform>/setup.sh --help
    platforms/<platform>/setup.sh --dry-run <arguments>
+   tests/<platform>/run.sh                       # if the platform has tests (CI runs them too)
    pwsh -c 'Invoke-ScriptAnalyzer -Path platforms/<platform>/setup.ps1'   # if any
    ```
 
