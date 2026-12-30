@@ -131,6 +131,24 @@ check "teardown" teardown
 check "teardown removes everything" removed
 TEARDOWN_WRITES="$(writes)"
 
+# AI Agent Studio: both readers get its viewer role, in either monitoring mode, and only when it is installed.
+with_studio() { edit_state '.sys_scope += [{sys_id: "50000000000000000000000000000009", scope: "sn_aia", active: "true"}]
+  | .sys_user_role += [{sys_id: "b0000000000000000000000000000099", name: "sn_aia.viewer"}]'; }
+viewers() { state | jq -r '[.sys_user_has_role[] | select(.role == "b0000000000000000000000000000099") | .user] as $u
+  | [.sys_user[] | select(.sys_id as $i | $u | index($i)) | .last_name] | sort | join(" ")'; }
+check "without AI Agent Studio nobody gets its role" test -z "$(viewers)"
+seed; with_studio
+check "setup with AI Agent Studio" setup "${FULL[@]}"
+check "Discover and Monitor get sn_aia.viewer, Ascend does not" test "$(viewers)" = "Discover Monitor"
+state | put_state
+check "a re-run with AI Agent Studio" setup "${FULL[@]}"
+check "that re-run makes no writes" test "$(writes)" = 0
+check "teardown with AI Agent Studio" teardown
+check "teardown removes that monitor too" removed
+seed; with_studio
+check "least-privilege setup with AI Agent Studio" setup --instance "$INST" --admin-user admin --monitor --monitor-least-privilege --enable-client-credentials
+check "a least-privilege monitor gets sn_aia.viewer" test "$(viewers)" = "Discover Monitor"
+
 seed
 check "fresh setup with --auth password" setup --instance "$INST" --admin-user admin --auth password --ascend --ascend-email ascend@example.com --monitor
 check "every password set by an update" test "$(state | jq '[.sys_user[] | select(.first_name == "Straiker") | select((.user_password // "") != "")] | length')" = 3
