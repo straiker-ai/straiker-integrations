@@ -52,8 +52,9 @@ The admin password is read from SERVICENOW_ADMIN_PASSWORD, or asked for on the t
   --yes                         Do not ask for confirmation.
   --dry-run                     Print what would be removed; change nothing.
   -h, --help                    Show this help.
-  --auth, --ascend, --ascend-email, --monitor, --monitor-least-privilege, --rotate and
-  --enable-client-credentials are accepted, so setup.sh's arguments can be reused, and ignored.
+  --auth, --ascend, --ascend-email, --monitor, --monitor-least-privilege, --rotate,
+  --enable-client-credentials and --allow-unverified-va-version are accepted, so setup.sh's
+  arguments can be reused, and ignored.
 
 Straiker stops working for this connection at once. Remove the integration in the Straiker
 console too. Virtual Agent conversations and interactions Ascend made are kept, and so is every
@@ -90,7 +91,7 @@ while [[ $# -gt 0 ]]; do
     --monitor-user=*) MONITOR_USER="${1#*=}"; shift ;;
     --disable-client-credentials) DISABLE_CC=1; shift ;;
     --auth|--ascend-email) need_value "$@"; shift 2 ;;
-    --auth=*|--ascend-email=*|--ascend|--monitor|--monitor-least-privilege|--rotate|--enable-client-credentials) shift ;;
+    --auth=*|--ascend-email=*|--ascend|--monitor|--monitor-least-privilege|--rotate|--enable-client-credentials|--allow-unverified-va-version) shift ;;
     --yes|-y) YES=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --admin-password*|--password*) die "the admin password is never an argument; set SERVICENOW_ADMIN_PASSWORD or type it when asked" ;;
@@ -240,8 +241,10 @@ admin_row="$(one sys_user "user_name=$ADMIN_USER" 'sys_id')"
 admin_roles="$(rows sys_user_has_role "user=$(jf "$admin_row" sys_id)^role.name=admin" sys_id 1)"
 [[ "$admin_roles" != "[]" ]] || die "$ADMIN_USER does not have the admin role"
 
-# Virtual Agent API, in this order: clear the provider's message auth and delete the message auth and
-# token (the token stops working), then restore the channel, and only then delete the guard rules.
+# Virtual Agent API, in this order: clear the provider's message auth and delete the message auth (the
+# token stops working), restore the channel, delete the token, and only then the guard rules. The
+# token record holds the channel's setting from before setup, so it is deleted only after the channel
+# is restored: a re-run after a failed restore still finds that setting.
 TV_ROW="$(one token_verification "name=$VA_AUTH_NAME" 'sys_id,description')"
 KEEP_RULES=""
 if [[ -n "$TV_ROW" && "$(jf "$TV_ROW" description)" != *"$MARK"* ]]; then
@@ -266,7 +269,6 @@ elif [[ -n "$PA_MA" && "$(jf "$pa_row" message_auth.name)" == "$VA_AUTH_NAME" ]]
   KEEP_RULES="'$PROVIDER_APP_NAME' still uses a message auth named '$VA_AUTH_NAME' that teardown does not remove"
 fi
 [[ -z "$MA_ID" ]] || plan DELETE message_auth "$MA_ID" "" "delete message_auth '$VA_AUTH_NAME'"
-[[ -z "$TV_ID" ]] || plan DELETE token_verification "$TV_ID" "" "delete token_verification '$VA_AUTH_NAME' (the Virtual Agent API token)"
 
 CH_ID="$(jf "$(one sys_cs_channel "name=$CHANNEL_NAME" 'sys_id')" sys_id)"
 if [[ -n "$TV_ROW" ]]; then
@@ -280,6 +282,7 @@ if [[ -n "$TV_ROW" ]]; then
     fi
   fi
 fi
+[[ -z "$TV_ID" ]] || plan DELETE token_verification "$TV_ID" "" "delete token_verification '$VA_AUTH_NAME' (the Virtual Agent API token)"
 
 for r in "$RULE_LOOKUP|sys_user" "$RULE_LINK|provider_user_map"; do
   rrow="$(one sys_script "name=${r%%|*}^collection=${r#*|}" 'sys_id,description')"
@@ -294,26 +297,40 @@ for r in "$RULE_LOOKUP|sys_user" "$RULE_LINK|provider_user_map"; do
 done
 
 # A user is setup's when it is web-service-only, named Straiker <label>, and holds no direct
-# role beyond those setup grants. Deleting it also removes its role grants.
+# role beyond those setup grants. Deleting it also removes its role grants. Its OAuth application
+# is setup's when it carries the marker and belongs to the user or, when the user was deleted by
+# hand, when the user it names no longer exists (setup would refuse to run while it is there).
 user_plan() { # NAME LABEL ALLOWED_ROLES
-  local name="$1" label="$2" allowed="$3 snc_internal" row uid r m extra="" app arow
+  local name="$1" label="$2" allowed="$3 snc_internal" row uid r m extra="" app arow au owned=0 gone=
   row="$(one sys_user "user_name=$name" 'sys_id,web_service_access_only,first_name,last_name')"
   USER_ID=""
-  [[ -n "$row" ]] || return 0
   uid="$(jf "$row" sys_id)"
   app="Straiker $label ($name)"
   arow="$(one oauth_entity "name=$app" 'sys_id,user,comments')"
   if [[ -n "$arow" ]]; then
-    if [[ "$(jf "$arow" comments)" == *"$MARK"* && "$(jf "$arow" user)" == "$uid" ]]; then
+    au="$(jf "$arow" user)"
+    if [[ "$(jf "$arow" comments)" == *"$MARK"* ]]; then
+      if [[ -n "$uid" ]]; then
+        if [[ "$au" == "$uid" ]]; then owned=1; fi
+      elif [[ -z "$au" ]]; then
+        owned=1
+      elif [[ "$au" =~ $SYSID_RE && -z "$(one sys_user "sys_id=$au" 'sys_id')" ]]; then
+        owned=1
+      fi
+    fi
+    if [[ "$owned" == 1 ]]; then
+      gone=""
+      [[ -n "$uid" ]] || gone="; its user no longer exists"
       # Auth scopes someone added to the application by hand go first, so none is left dangling.
       for m in $(rows oauth_entity_auth_scope_mapping "oauth_entity=$(jf "$arow" sys_id)" sys_id 100 | jq -r '.[].sys_id'); do
         plan DELETE oauth_entity_auth_scope_mapping "$m" "" "delete auth scope mapping $m of OAuth application '$app'"
       done
-      plan DELETE oauth_entity "$(jf "$arow" sys_id)" "" "delete OAuth application '$app' (its client ID and secret stop working)"
+      plan DELETE oauth_entity "$(jf "$arow" sys_id)" "" "delete OAuth application '$app' (its client ID and secret stop working)$gone"
     else
       keep "OAuth application '$app': setup did not create it, or it belongs to another user"
     fi
   fi
+  [[ -n "$row" ]] || return 0
   if [[ "$(jf "$row" web_service_access_only)" != true || "$(jf "$row" first_name)" != Straiker || "$(jf "$row" last_name)" != "$label" ]]; then
     keep "user '$name': not the web-service-only 'Straiker $label' user setup creates"
     return 0
@@ -354,6 +371,25 @@ user_plan "$MONITOR_USER" "Monitor" "$MONITOR_ROLES"
 user_plan "$DISCOVER_USER" "Discover" "$DISCOVER_ROLES"
 DISCOVER_ID="$USER_ID"
 [[ -z "$DISCOVER_ID" ]] || plan DELETE sys_user "$DISCOVER_ID" "" "delete user $DISCOVER_USER (and its role grants)"
+
+# Advice only: setup's OAuth applications and users under names teardown was not given (setup ran
+# with --discover-user, --ascend-user or --monitor-user). Listed, never removed.
+planned=" ${P_ID[*]-} "
+named=" $(lower "$DISCOVER_USER") $(lower "$ASCEND_USER") $(lower "$MONITOR_USER") "
+other_apps="$(try_rows oauth_entity "nameSTARTSWITHStraiker ^commentsLIKECreated by Straiker setup.sh" 'sys_id,name' 50)" || keep "could not look for setup's OAuth applications under other user names"
+while IFS=$'\t' read -r oid oname; do
+  [[ -n "$oid" ]] || continue
+  has_word "$planned" "$oid" && continue
+  case "$oname" in "Straiker Discover ($DISCOVER_USER)"|"Straiker Ascend ($ASCEND_USER)"|"Straiker Monitor ($MONITOR_USER)") continue ;; esac
+  keep "OAuth application '$oname' ($oid): setup made it, for a user name teardown was not given. Re-run teardown with that user's --discover-user, --ascend-user or --monitor-user"
+done < <(printf '%s' "$other_apps" | jq -r '.[] | [.sys_id, .name] | @tsv')
+other_users="$(try_rows sys_user "first_name=Straiker^last_nameINDiscover,Ascend,Monitor^web_service_access_only=true" 'sys_id,user_name,last_name' 50)" || keep "could not look for setup's users under other user names"
+while IFS=$'\t' read -r oid oname olabel; do
+  [[ -n "$oid" ]] || continue
+  has_word "$planned" "$oid" && continue
+  has_word "$named" "$(lower "$oname")" && continue
+  keep "user '$oname' (Straiker $olabel): setup's shape, under a name teardown was not given. Re-run teardown with --$(lower "$olabel")-user $oname"
+done < <(printf '%s' "$other_users" | jq -r '.[] | [.sys_id, .user_name, .last_name] | @tsv')
 
 cc_row="$(one sys_properties "name=$CC_PROP" 'sys_id,value')"
 if [[ -n "$cc_row" && "$(jf "$cc_row" value)" == true ]]; then

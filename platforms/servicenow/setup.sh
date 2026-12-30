@@ -54,7 +54,8 @@ usage() {
 Usage: setup.sh --instance URL --admin-user NAME [--auth oauth|password]
                 [--ascend --ascend-email EMAIL] [--monitor [--monitor-least-privilege]]
                 [--discover-user NAME] [--ascend-user NAME] [--monitor-user NAME]
-                [--enable-client-credentials] [--rotate] [--dry-run] [--help]
+                [--enable-client-credentials] [--allow-unverified-va-version] [--rotate]
+                [--dry-run] [--help]
 
 Grants Straiker access to one ServiceNow instance through the REST Table API. Run it as a user
 with the admin role. The admin password is read from SERVICENOW_ADMIN_PASSWORD, or asked for on
@@ -83,6 +84,10 @@ the terminal; it is never an argument.
   --enable-client-credentials  With --auth oauth: set the instance-wide system property
                                glide.oauth.inbound.client.credential.grant_type.enabled to true.
                                Without this flag the script only tells you whether it is set.
+  --allow-unverified-va-version
+                               With --ascend: set up the Virtual Agent API even when its version
+                               is not the one the guard rules were verified with. Only if you run
+                               the guard re-check in the README right after setup.
   --rotate                     Mint new credentials for accounts that already exist (password,
                                OAuth client secret, Virtual Agent API token). The old ones stop
                                working at once.
@@ -124,6 +129,7 @@ MONITOR=0
 MONITOR_LP=0
 MONITOR_USER="straiker_monitor"
 ENABLE_CC=0
+ALLOW_UNVERIFIED_VA=0
 ROTATE=0
 DRY_RUN=0
 
@@ -149,6 +155,7 @@ while [[ $# -gt 0 ]]; do
     --monitor-user) need_value "$@"; MONITOR_USER="$2"; shift 2 ;;
     --monitor-user=*) MONITOR_USER="${1#*=}"; shift ;;
     --enable-client-credentials) ENABLE_CC=1; shift ;;
+    --allow-unverified-va-version) ALLOW_UNVERIFIED_VA=1; shift ;;
     --rotate) ROTATE=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --admin-password*|--password*) die "the admin password is never an argument; set SERVICENOW_ADMIN_PASSWORD or type it when asked" ;;
@@ -413,9 +420,15 @@ if [[ "$ASCEND" == 1 && "$OFFLINE" == 0 ]]; then
   va_row="$(one sys_scope "scope=$VA_SCOPE^active=true" 'sys_id,version')"
   [[ -n "$va_row" ]] || die "the Virtual Agent API ($VA_SCOPE) is not installed. Install it from the ServiceNow Store (System Applications > All Available Applications), then re-run"
   VA_VERSION="$(jf "$va_row" version)"
+  # The lookup guard acts on the exact query the API's auto-link makes, verified with one version.
+  # Another version may make another query, which the guard would let through: refuse unless asked.
   if [[ "$VA_VERSION" != "$VA_VERIFIED_VERSION" ]]; then
+    if [[ "$ALLOW_UNVERIFIED_VA" != 1 ]]; then
+      die "the Virtual Agent API here is version ${VA_VERSION:-unknown}, and the guard rules were verified only with $VA_VERIFIED_VERSION. They act on the exact account lookup the API makes, which another version may change, so setup does not switch the token on. Nothing was changed. To go ahead, re-run with --allow-unverified-va-version and run the guard re-check in the README (\"Re-check the guard\") right after setup, before entering the values in Straiker; if it fails, run teardown.sh"
+    fi
     log "warning: the Virtual Agent API here is version ${VA_VERSION:-unknown}; the guard rules were verified with $VA_VERIFIED_VERSION."
-    log "         Re-verify them (README, \"Why the guard rules matter\") before Ascend uses this instance."
+    log "         Going ahead (--allow-unverified-va-version). Run the guard re-check in the README (\"Re-check the guard\")"
+    log "         now, before entering the values in Straiker; if it fails, run teardown.sh."
   fi
 
   ch_row="$(one sys_cs_channel "name=$CHANNEL_NAME" 'sys_id,synchronous')"
@@ -468,17 +481,17 @@ fi
 
 # ── Preflight: the Straiker accounts and their OAuth applications (read-only) ─
 
-# check_user NAME EMAIL ALLOWED_ROLES [LAST_NAME]: an existing user must be web-service-only, active,
-# not locked out, have the email given (Ascend), and hold no direct role setup would not grant. With
-# LAST_NAME (the Defend monitor), it must also be named "Straiker LAST_NAME", the shape teardown
-# removes. Prints the user's sys_id, or nothing when it does not exist yet.
+# check_user NAME EMAIL ALLOWED_ROLES LAST_NAME: an existing user must be named "Straiker LAST_NAME"
+# (the shape setup creates and teardown removes, so setup never adopts someone else's account),
+# web-service-only, active, not locked out, have the email given (Ascend), and hold no direct role
+# setup would not grant. Prints the user's sys_id, or nothing when it does not exist yet.
 check_user() {
-  local name="$1" email="$2" allowed="$3 snc_internal" last="${4:-}" row uid r roles extra=""
+  local name="$1" email="$2" allowed="$3 snc_internal" last="$4" row uid r roles extra=""
   row="$(one sys_user "user_name=$name" 'sys_id,active,locked_out,web_service_access_only,email,first_name,last_name')" || exit 1
   [[ -n "$row" ]] || return 0
   uid="$(jf "$row" sys_id)"
-  if [[ -n "$last" && ( "$(jf "$row" first_name)" != Straiker || "$(jf "$row" last_name)" != "$last" ) ]]; then
-    die "user '$name' exists but is not named 'Straiker $last', so teardown would not remove it. Rename it to 'Straiker $last', or choose another name"
+  if [[ "$(jf "$row" first_name)" != Straiker || "$(jf "$row" last_name)" != "$last" ]]; then
+    die "user '$name' exists but is not named 'Straiker $last', so setup did not create it and does not adopt it (it would change its roles and credential). Choose another name, or, if it is a Straiker account from an earlier setup, rename it to 'Straiker $last'"
   fi
   [[ "$(jf "$row" web_service_access_only)" == true ]] \
     || die "user '$name' exists and is not web-service-only. Setup does not adopt an interactive account: choose another name or remove it"
@@ -507,15 +520,21 @@ check_app() {
   printf '%s' "$row"
 }
 
-DISCOVER_ID="$(check_user "$DISCOVER_USER" "" "$DISCOVER_ROLES $AIA_ROLE")"
+DISCOVER_ID="$(check_user "$DISCOVER_USER" "" "$DISCOVER_ROLES $AIA_ROLE" Discover)"
 ASCEND_ID=""
-[[ "$ASCEND" == 0 ]] || ASCEND_ID="$(check_user "$ASCEND_USER" "$ASCEND_EMAIL" "")"
+[[ "$ASCEND" == 0 ]] || ASCEND_ID="$(check_user "$ASCEND_USER" "$ASCEND_EMAIL" "" Ascend)"
 # Defend monitoring: an existing monitor user (for example one a prototype made) is reused like
 # the others. In least-privilege mode it may not hold interaction_admin.
 MONITOR_ALLOWED="snc_read_only $INTERACTION_ADMIN $MONITOR_LP_ROLE"
 [[ "$MONITOR_LP" == 0 ]] || MONITOR_ALLOWED="snc_read_only $MONITOR_LP_ROLE"
 MONITOR_ID=""
 [[ "$MONITOR" == 0 ]] || MONITOR_ID="$(check_user "$MONITOR_USER" "" "$MONITOR_ALLOWED" Monitor)"
+# A monitor set up with --monitor-least-privilege holds the custom role. Without the flag, setup would
+# grant interaction_admin on top of it, which reads every interaction: stop instead.
+if [[ "$MONITOR_LP" == 0 && -n "$MONITOR_ID" ]] \
+  && [[ "$(rows sys_user_has_role "user=$MONITOR_ID^role.name=$MONITOR_LP_ROLE" sys_id 1)" != "[]" ]]; then
+  die "user '$MONITOR_USER' holds $MONITOR_LP_ROLE, so it was set up with --monitor-least-privilege. Without that flag setup would grant $INTERACTION_ADMIN, which reads every interaction on the instance. Re-run with --monitor-least-privilege; to switch to $INTERACTION_ADMIN on purpose, remove $MONITOR_LP_ROLE from the user first. Nothing was changed"
+fi
 DISCOVER_APP_ROW=""
 ASCEND_APP_ROW=""
 MONITOR_APP_ROW=""
@@ -638,17 +657,22 @@ create_user() {
   [[ "$DRY_RUN" == 0 ]] || W_ID="<sys_id of $1>"
 }
 
-# check_effective_roles UID NAME [ALLOWED] [REQUIRED]: after the grants and before any credential,
-# stops if any role (inherited too) is an admin role, or a REQUIRED role is missing. interaction_admin
-# is refused too, unless ALLOWED names it (the Defend monitor only).
+# check_effective_roles UID NAME [ALLOWED] [REQUIRED] [ONLY]: after the grants and before any
+# credential, stops if any role (inherited too) is an admin role, or a REQUIRED role is missing.
+# interaction_admin is refused too, unless ALLOWED names it (the Defend monitor only). With ONLY, any
+# role outside it stops setup as well (the Ascend user, which holds snc_internal and nothing else).
 check_effective_roles() {
-  local uid="$1" name="$2" allow="${3:-}" required="${4:-}" all r bad=""
+  local uid="$1" name="$2" allow="${3:-}" required="${4:-}" only="${5:-}" all r bad="" other=""
   [[ "$DRY_RUN" == 0 ]] || return 0
   all="$(rows sys_user_has_role "user=$uid" 'role.name' 1000 | jq -r '.[]["role.name"] // empty' | sort -u | tr '\n' ' ')"
   for r in $all; do
     if has_word "$REFUSED_ROLES $INTERACTION_ADMIN" "$r" && ! has_word "$allow" "$r"; then bad="$bad $r"; fi
   done
   [[ -z "$bad" ]] || die "user '$name' ends up with admin roles:$bad. Remove them; Straiker refuses such an account. No credential was created"
+  if [[ -n "$only" ]]; then
+    for r in $all; do has_word "$only" "$r" || other="$other $r"; done
+    [[ -z "$other" ]] || die "user '$name' holds roles beyond $only:$other (directly, or through a group or another role). Ascend chats with your Virtual Agent as this user, so it must have no other access: remove them (check its groups), or choose another --ascend-user. No credential was created"
+  fi
   for r in $required; do
     has_word "$all" "$r" || die "user '$name' does not hold $r after the grants; it must, to stay read-only. No credential was created"
   done
@@ -782,7 +806,7 @@ if [[ "$ASCEND" == 1 ]]; then
     ASCEND_ID="$W_ID"; ASCEND_NEW=1
   fi
   note "no roles granted: it chats as an ordinary signed-in user (snc_internal only)"
-  check_effective_roles "$ASCEND_ID" "$ASCEND_USER"
+  check_effective_roles "$ASCEND_ID" "$ASCEND_USER" "" "" snc_internal
 fi
 
 MONITOR_NEW=0
@@ -881,7 +905,7 @@ if [[ "$ASCEND" == 1 ]]; then
   // $MARK teardown.sh deletes it.
   // During any Virtual Agent API request, the account-link lookup (email=...^locked_out=false^active=true)
   // may return only the Straiker Ascend user. ServiceNow routes many spellings of the API path
-  // (versioned, repeated slashes, ;params, percent-encoding), so the URI is normalised and any path
+  // (versioned, repeated slashes, ;params, percent-encoding, . and .. segments), so the URI is normalised and any path
   // with a /sn_va_as_service/ segment counts, as does the Batch API (/api/now/batch), which can carry
   // Virtual Agent API calls, and any request signed in as the Ascend user. If the request or its URI
   // cannot be read or decoded, the lookup is limited too (fail closed). An email lookup that also
@@ -903,6 +927,13 @@ if [[ "$ASCEND" == 1 ]]; then
         uri = decoded;
       }
       uri = uri.toLowerCase().replace(/\\\\/g, '/').replace(/;[^\/]*/g, '').replace(/\/{2,}/g, '/');
+      var segs = uri.split('/'), kept = [];
+      for (var j = 0; j < segs.length; j++) {
+        if (segs[j] === '.') continue;
+        if (segs[j] === '..') { if (kept.length > 1) kept.pop(); continue; }
+        kept.push(segs[j]);
+      }
+      uri = kept.join('/');
       covered = /\/sn_va_as_service(\/|\$)/.test(uri) || /^\/api\/now\/(v[0-9]+\/)?batch(\/|\$)/.test(uri);
     }
   } catch (e) {
