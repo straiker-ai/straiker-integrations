@@ -105,7 +105,8 @@ What it does:
   channel set to synchronous, and two business rules so the token can only ever chat as that
   user.
   Defend monitoring (only with --monitor): a web-service-only user with snc_read_only and
-  interaction_admin, which it needs to read Virtual Agent messages. snc_read_only makes it
+  interaction_admin, which it needs to read Virtual Agent messages, plus sn_aia.viewer when AI
+  Agent Studio (scope sn_aia) is installed, to read AI agent runs. snc_read_only makes it
   read-only.
 
 Output: the values to paste into Straiker, printed once to stdout. A re-run keeps existing
@@ -525,8 +526,8 @@ ASCEND_ID=""
 [[ "$ASCEND" == 0 ]] || ASCEND_ID="$(check_user "$ASCEND_USER" "$ASCEND_EMAIL" "" Ascend)"
 # Defend monitoring: an existing monitor user (for example one a prototype made) is reused like
 # the others. In least-privilege mode it may not hold interaction_admin.
-MONITOR_ALLOWED="snc_read_only $INTERACTION_ADMIN $MONITOR_LP_ROLE"
-[[ "$MONITOR_LP" == 0 ]] || MONITOR_ALLOWED="snc_read_only $MONITOR_LP_ROLE"
+MONITOR_ALLOWED="snc_read_only $INTERACTION_ADMIN $MONITOR_LP_ROLE $AIA_ROLE"
+[[ "$MONITOR_LP" == 0 ]] || MONITOR_ALLOWED="snc_read_only $MONITOR_LP_ROLE $AIA_ROLE"
 MONITOR_ID=""
 [[ "$MONITOR" == 0 ]] || MONITOR_ID="$(check_user "$MONITOR_USER" "" "$MONITOR_ALLOWED" Monitor)"
 # A monitor set up with --monitor-least-privilege holds the custom role. Without the flag, setup would
@@ -813,7 +814,7 @@ MONITOR_NEW=0
 MONITOR_LP_PENDING=0
 if [[ "$MONITOR" == 1 ]]; then
   section "Defend monitoring user '$MONITOR_USER'"
-  note "Reads Virtual Agent conversations and messages after they happen. It never chats and never blocks."
+  note "Reads Virtual Agent conversations and AI agent runs after they happen. It never chats and never blocks."
   if [[ -n "$MONITOR_ID" ]]; then
     note "reusing user '$MONITOR_USER' ($MONITOR_ID)"
   else
@@ -821,6 +822,13 @@ if [[ "$MONITOR" == 1 ]]; then
     MONITOR_ID="$W_ID"; MONITOR_NEW=1
   fi
   grant_role "$MONITOR_ID" "$MONITOR_USER" snc_read_only "$MONITOR_NEW"
+  case "$HAS_AIA" in
+    1)
+      note "$AIA_ROLE reads the AI agents' runs: their messages, tool calls and results."
+      grant_role "$MONITOR_ID" "$MONITOR_USER" "$AIA_ROLE" "$MONITOR_NEW" ;;
+    0) note "AI Agent Studio (scope sn_aia) is not installed; $AIA_ROLE not granted. Re-run after installing it." ;;
+    *) note "plus $AIA_ROLE, only if AI Agent Studio (scope sn_aia) is installed" ;;
+  esac
   if [[ "$MONITOR_LP" == 0 ]]; then
     note "$INTERACTION_ADMIN: the read ACLs on sys_cs_message let only a message's creator, the"
     note "conversation's members and $INTERACTION_ADMIN read it; any other reader gets no messages."

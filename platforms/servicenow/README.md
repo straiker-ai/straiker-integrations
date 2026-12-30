@@ -207,9 +207,13 @@ newer release brings in its fixes; it also undoes local edits to the rules.
 | Role `snc_read_only` | `sys_user_has_role` | Makes the user read-only, as for Discover. |
 | Role `interaction_admin` (not with `--monitor-least-privilege`) | `sys_user_has_role` | Reads `sys_cs_conversation` and `sys_cs_message`. See below. |
 | Role `straiker_monitor_reader`, only with `--monitor-least-privilege` and once a security administrator has created it | `sys_user_has_role` | Takes the place of `interaction_admin`, through read ACLs a security administrator adds. See [Least privilege](#least-privilege). |
+| Role `sn_aia.viewer`, only when AI Agent Studio (scope `sn_aia`) is installed | `sys_user_has_role` | Reads the AI agents' runs. ServiceNow's role for read access to the AI agent tables. |
 
 Defend reads, with `GET` only: `sys_cs_conversation` (state, times, channel, topic, the user who
 started it) and `sys_cs_message` (each message's direction, order, type and `payload`, the text).
+With AI Agent Studio it also reads `sn_aia_execution_plan` (each run: its agent, objective, state and
+who started it), `sn_aia_message` (what was said) and `sn_aia_execution_task` (each tool call with
+its inputs and result).
 It **cannot** change any record (snc_read_only), chat with the Virtual Agent, or sign in to the UI.
 It skips input the Virtual Agent marks sensitive (`is_sensitive`).
 
@@ -250,7 +254,8 @@ a re-run never adds `interaction_admin`.
 **An existing Straiker user**, for example one an earlier prototype created, is reused only when it
 has setup's shape: named `Straiker Discover`, `Straiker Ascend` or `Straiker Monitor` (first and
 last name), web-service-only, active, and holding no direct role beyond the ones setup grants that
-user (for `<monitor>`, `snc_read_only`, `interaction_admin` and `straiker_monitor_reader`). Setup
+user (for `<monitor>`, `snc_read_only`, `interaction_admin`, `straiker_monitor_reader` and
+`sn_aia.viewer`). Setup
 grants what is missing and adds its OAuth application. With `--auth password` it keeps its
 password, which Straiker does not know: re-run with `--rotate`. Anything else about it makes setup
 stop before the first change. A user with another name is refused, so setup never takes over
