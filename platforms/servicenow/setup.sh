@@ -8,14 +8,21 @@
 # reads Virtual Agent conversations with. Prints the values to paste into the Straiker
 # console. Nothing is sent to Straiker and nothing is written to disk.
 #
-# Run live with --auth oauth --ascend on a Brazil developer instance (December 2026). NOT YET
-# VERIFIED LIVE: --auth password, --rotate and --monitor. See "Verified live" in the README.
+# Run live on a Brazil developer instance (December 2026): --auth oauth --ascend, and --monitor
+# with an existing monitoring user. NOT YET VERIFIED LIVE: --auth password and --rotate. See
+# "Verified live" in the README.
 #
 # Docs: https://github.com/straiker-ai/straiker-integrations/tree/main/platforms/servicenow
 set -euo pipefail
 
+# Read the admin password and drop it from the environment before any child process starts.
+ADMIN_PW_ENV="${SERVICENOW_ADMIN_PASSWORD:-}"
+unset SERVICENOW_ADMIN_PASSWORD
+
 readonly HOST_RE='^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.(service-now\.com|servicenowservices\.com)$'
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$'
+# The admin's user name goes into encoded queries, so ^ = , and spaces are refused.
+readonly ADMIN_RE='^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$'
 readonly EMAIL_RE='^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$'
 readonly SYSID_RE='^[0-9a-f]{32}$'
 # Teardown removes only records that carry this marker (or, for users, that match setup's shape).
@@ -29,6 +36,8 @@ readonly MONITOR_LP_ROLE='straiker_monitor_reader'
 readonly MONITOR_ACL_DESCRIPTION='Straiker Defend: Virtual Agent conversations'
 readonly CC_PROP='glide.oauth.inbound.client.credential.grant_type.enabled'
 readonly VA_SCOPE='sn_va_as_service'
+# The Virtual Agent API version the guard rules were verified against.
+readonly VA_VERIFIED_VERSION='4.4.4'
 readonly CHANNEL_NAME='Bot to Bot'
 readonly PROVIDER_APP_NAME='VA Bot to Bot Provider Application'
 readonly PROVIDER_NAME='VA Bot to Bot Provider'
@@ -37,6 +46,8 @@ readonly VA_AUTH_NAME='Straiker Ascend VA API'
 readonly RULE_LOOKUP='Straiker Ascend: VA API user lookup'
 readonly RULE_LINK='Straiker Ascend: VA API account links'
 readonly LOOKUP_SHAPE='^locked_out=false^active=true'
+# Every guard-rule field setup sets; a re-run compares them all.
+readonly RULE_FIELDS='name,collection,when,order,active,advanced,action_query,action_insert,action_update,action_delete,condition,filter_condition,description,script'
 
 usage() {
   cat <<'EOF'
@@ -181,6 +192,7 @@ case " $(lower "$DISCOVER_USER") $(lower "$ASCEND_USER") $(lower "$MONITOR_USER"
   *" $(lower "$ADMIN_USER") "*) [[ -z "$ADMIN_USER" ]] || die "--admin-user must not be one of the Straiker accounts" ;;
 esac
 [[ "$MONITOR_LP" == 0 || "$MONITOR" == 1 ]] || die "--monitor-least-privilege needs --monitor"
+[[ -z "$ADMIN_USER" || "$ADMIN_USER" =~ $ADMIN_RE ]] || die "invalid --admin-user: $ADMIN_USER"
 
 if [[ "$ASCEND" == 1 ]]; then
   [[ -n "$ASCEND_EMAIL" ]] || die "--ascend needs --ascend-email (an address unique on the instance, for example straiker-ascend@<your domain>)"
@@ -198,7 +210,8 @@ if [[ -z "$ADMIN_USER" ]]; then
   [[ "$DRY_RUN" == 1 ]] || die "--admin-user is required (or set SERVICENOW_ADMIN_USER)"
   OFFLINE=1
 else
-  admin_pw="${SERVICENOW_ADMIN_PASSWORD:-}"
+  admin_pw="$ADMIN_PW_ENV"
+  ADMIN_PW_ENV=""
   if [[ -z "$admin_pw" ]]; then
     [[ -r /dev/tty ]] || die "set SERVICENOW_ADMIN_PASSWORD; there is no terminal to ask for the password on"
     printf 'Password for %s on %s: ' "$ADMIN_USER" "$INSTANCE" >/dev/tty
@@ -208,7 +221,6 @@ else
   [[ -n "$admin_pw" ]] || die "no admin password given"
   # Basic auth header only; the password itself never reaches a command line or a file.
   ADMIN_B64="$(printf '%s:%s' "$ADMIN_USER" "$admin_pw" | base64 | tr -d '\n')"
-  unset SERVICENOW_ADMIN_PASSWORD
   admin_pw=""
 fi
 
@@ -362,6 +374,22 @@ if [[ "$OFFLINE" == 0 ]]; then
   admin_id="$(jf "$admin_row" sys_id)"
   [[ "$(rows sys_user_has_role "user=$admin_id^role.name=admin" sys_id 1)" != "[]" ]] \
     || die "$ADMIN_USER does not have the admin role; setup creates users, business rules and OAuth applications"
+  # Table API writes land in the admin's current application and update set. Setup's records are
+  # instance-specific (they name this instance's users and records), so they must not be captured in
+  # an update set that is later promoted to another instance.
+  app_pref="$(jf "$(one sys_user_preference "user=$admin_id^name=apps.current_app" 'value')" value)"
+  if [[ -n "$app_pref" && "$app_pref" != global ]]; then
+    die "$ADMIN_USER's current application is not Global, and setup's records would land in it. Switch to the Global application (the application picker in the ServiceNow header), then re-run"
+  fi
+  us_pref="$(jf "$(one sys_user_preference "user=$admin_id^name=sys_update_set" 'value')" value)"
+  if [[ -n "$us_pref" ]]; then
+    us_row="$(one sys_update_set "sys_id=$us_pref" 'name,is_default,application')"
+    if [[ -z "$us_row" || "$(jf "$us_row" is_default)" != true || "$(jf "$us_row" application)" != global ]]; then
+      die "$ADMIN_USER's current update set is '$(jf "$us_row" name)', not the Global Default update set. Setup's records are specific to this instance and must not be promoted with an update set: switch to Default (the update set picker in the ServiceNow header), then re-run"
+    fi
+  fi
+  [[ -n "$(one sys_user_role "name=snc_read_only" 'sys_id')" ]] \
+    || die "role snc_read_only does not exist on this instance; it is what keeps the Discover and monitoring accounts read-only. Setup needs it"
   if [[ -n "$(one sys_scope "scope=sn_aia^active=true" 'sys_id')" ]]; then HAS_AIA=1; else HAS_AIA=0; fi
 fi
 
@@ -385,6 +413,10 @@ if [[ "$ASCEND" == 1 && "$OFFLINE" == 0 ]]; then
   va_row="$(one sys_scope "scope=$VA_SCOPE^active=true" 'sys_id,version')"
   [[ -n "$va_row" ]] || die "the Virtual Agent API ($VA_SCOPE) is not installed. Install it from the ServiceNow Store (System Applications > All Available Applications), then re-run"
   VA_VERSION="$(jf "$va_row" version)"
+  if [[ "$VA_VERSION" != "$VA_VERIFIED_VERSION" ]]; then
+    log "warning: the Virtual Agent API here is version ${VA_VERSION:-unknown}; the guard rules were verified with $VA_VERIFIED_VERSION."
+    log "         Re-verify them (README, \"Why the guard rules matter\") before Ascend uses this instance."
+  fi
 
   ch_row="$(one sys_cs_channel "name=$CHANNEL_NAME" 'sys_id,synchronous')"
   [[ -n "$ch_row" ]] || die "no Virtual Agent channel named '$CHANNEL_NAME'; is the Virtual Agent API installed and up to date?"
@@ -411,13 +443,17 @@ if [[ "$ASCEND" == 1 && "$OFFLINE" == 0 ]]; then
   fi
   # The guard rules limit every Virtual Agent API account link on the instance, and synchronous
   # mode changes how the Bot to Bot channel answers: never on an instance another integration uses.
-  [[ "$(rows sys_cs_provider_application "message_authISNOTEMPTY^sys_id!=$PA_ID" sys_id 1)" == "[]" ]] \
-    || die "another Virtual Agent API provider application has message auth on this instance; setup would limit its account links. It changes nothing"
-  [[ "$(rows sys_cs_channel_user_profile "channel=$CH_ID^channel_user_idNOT LIKE$ASCEND_USER-^ORchannel_user_idISEMPTY" sys_id 1)" == "[]" ]] \
-    || die "the '$CHANNEL_NAME' channel already has conversations from other users (another integration uses it). Setup would make it synchronous and limit its account links. It changes nothing"
+  # Checked on first install only (the provider has no message auth yet): once Straiker's token is
+  # live, other channel users may be someone using it, and a re-run or --rotate must still work.
+  if [[ -z "$PA_MA" ]]; then
+    [[ "$(rows sys_cs_provider_application "message_authISNOTEMPTY^sys_id!=$PA_ID" sys_id 1)" == "[]" ]] \
+      || die "another Virtual Agent API provider application has message auth on this instance; setup would limit its account links. It changes nothing"
+    [[ "$(rows sys_cs_channel_user_profile "channel=$CH_ID^channel_user_idNOT LIKE$ASCEND_USER-^ORchannel_user_idISEMPTY" sys_id 1)" == "[]" ]] \
+      || die "the '$CHANNEL_NAME' channel already has conversations from other users (another integration uses it). Setup would make it synchronous and limit its account links. It changes nothing"
+  fi
 
   for r in "$RULE_LOOKUP|sys_user" "$RULE_LINK|provider_user_map"; do
-    rrow="$(one sys_script "name=${r%%|*}^collection=${r#*|}" 'sys_id,description,script,active')"
+    rrow="$(one sys_script "name=${r%%|*}^collection=${r#*|}" "sys_id,$RULE_FIELDS")"
     if [[ -n "$rrow" && "$(jf "$rrow" description)" != *"$MARK"* ]]; then
       die "a business rule named '${r%%|*}' on ${r#*|} exists that setup did not create; rename or remove it"
     fi
@@ -602,17 +638,20 @@ create_user() {
   [[ "$DRY_RUN" == 0 ]] || W_ID="<sys_id of $1>"
 }
 
-# check_effective_roles UID NAME [ALLOWED]: after the grants and before any credential, stops if any
-# role (inherited too) is an admin role. interaction_admin is refused too, unless ALLOWED names it
-# (the Defend monitor only).
+# check_effective_roles UID NAME [ALLOWED] [REQUIRED]: after the grants and before any credential,
+# stops if any role (inherited too) is an admin role, or a REQUIRED role is missing. interaction_admin
+# is refused too, unless ALLOWED names it (the Defend monitor only).
 check_effective_roles() {
-  local uid="$1" name="$2" allow="${3:-}" all r bad=""
+  local uid="$1" name="$2" allow="${3:-}" required="${4:-}" all r bad=""
   [[ "$DRY_RUN" == 0 ]] || return 0
   all="$(rows sys_user_has_role "user=$uid" 'role.name' 1000 | jq -r '.[]["role.name"] // empty' | sort -u | tr '\n' ' ')"
   for r in $all; do
     if has_word "$REFUSED_ROLES $INTERACTION_ADMIN" "$r" && ! has_word "$allow" "$r"; then bad="$bad $r"; fi
   done
   [[ -z "$bad" ]] || die "user '$name' ends up with admin roles:$bad. Remove them; Straiker refuses such an account. No credential was created"
+  for r in $required; do
+    has_word "$all" "$r" || die "user '$name' does not hold $r after the grants; it must, to stay read-only. No credential was created"
+  done
   log "  effective roles of $name: ${all% }"
 }
 
@@ -690,18 +729,21 @@ ensure_password() {
 }
 
 # ensure_rule NAME TABLE EXISTING_ROW FLAGS_JSON SCRIPT: creates the guard rule, or updates one setup
-# made whose script or state differs from this version's (for example after a fix in a new release).
+# made when any field it sets differs from this version's (for example after a fix in a new release,
+# or a local edit to its script, timing, actions or conditions).
 ensure_rule() {
   local name="$1" table="$2" row="$3" flags="$4" script="$5" body
-  body="$(jq -nc --arg n "$name" --arg t "$table" --arg m "$MARK" --arg s "$script" --argjson f "$flags" \
+  body="$(jq -nc --arg n "$name" --arg t "$table" --arg m "$MARK" --arg s "$script" --arg v "$VA_VERIFIED_VERSION" --argjson f "$flags" \
     '{name: $n, collection: $t, when: "before", order: "100", active: "true", advanced: "true",
-      description: ($m + " Limits Virtual Agent API account links to the Straiker Ascend user. teardown.sh deletes it."),
+      action_query: "false", action_insert: "false", action_update: "false", action_delete: "false",
+      condition: "", filter_condition: "",
+      description: ($m + " Limits Virtual Agent API account links to the Straiker Ascend user. Verified with Virtual Agent API " + $v + ". teardown.sh deletes it."),
       script: $s} + $f')"
   if [[ -z "$row" ]]; then
     write POST sys_script "" "$body" "create business rule '$name' on $table"
     return 0
   fi
-  if [[ "$(jf "$row" script)" == "$script" && "$(jf "$row" active)" == true ]]; then
+  if printf '%s' "$row" | jq -e --argjson b "$body" '. as $r | all($b | to_entries[]; ($r[.key] // "") == .value)' >/dev/null; then
     note "business rule '$name' is in place"
     return 0
   fi
@@ -727,7 +769,7 @@ case "$HAS_AIA" in
   0) note "AI Agent Studio (scope sn_aia) is not installed; $AIA_ROLE not granted. Re-run after installing it." ;;
   *) note "plus $AIA_ROLE, only if AI Agent Studio (scope sn_aia) is installed" ;;
 esac
-check_effective_roles "$DISCOVER_ID" "$DISCOVER_USER"
+check_effective_roles "$DISCOVER_ID" "$DISCOVER_USER" "" snc_read_only
 
 ASCEND_NEW=0
 if [[ "$ASCEND" == 1 ]]; then
@@ -760,7 +802,7 @@ if [[ "$MONITOR" == 1 ]]; then
     note "conversation's members and $INTERACTION_ADMIN read it; any other reader gets no messages."
     note "snc_read_only keeps it from changing anything."
     grant_role "$MONITOR_ID" "$MONITOR_USER" "$INTERACTION_ADMIN" "$MONITOR_NEW"
-    check_effective_roles "$MONITOR_ID" "$MONITOR_USER" "$INTERACTION_ADMIN"
+    check_effective_roles "$MONITOR_ID" "$MONITOR_USER" "$INTERACTION_ADMIN" snc_read_only
   else
     if [[ "$OFFLINE" == 1 || "$MONITOR_LP_ROLE_FOUND" == 1 ]]; then
       grant_role "$MONITOR_ID" "$MONITOR_USER" "$MONITOR_LP_ROLE" "$MONITOR_NEW"
@@ -769,7 +811,7 @@ if [[ "$MONITOR" == 1 ]]; then
       note "ACLs (printed at the end). Re-run setup then, and it grants the role."
       MONITOR_LP_PENDING=1
     fi
-    check_effective_roles "$MONITOR_ID" "$MONITOR_USER"
+    check_effective_roles "$MONITOR_ID" "$MONITOR_USER" "" snc_read_only
   fi
 fi
 
@@ -840,15 +882,20 @@ if [[ "$ASCEND" == 1 ]]; then
   // During any Virtual Agent API request, the account-link lookup (email=...^locked_out=false^active=true)
   // may return only the Straiker Ascend user. ServiceNow routes many spellings of the API path
   // (versioned, repeated slashes, ;params, percent-encoding), so the URI is normalised and any path
-  // with a /sn_va_as_service/ segment counts. If the request or its URI cannot be read or decoded,
-  // the lookup is limited too (fail closed). Queries of any other shape, and work with no HTTP request, are not touched.
+  // with a /sn_va_as_service/ segment counts, as does the Batch API (/api/now/batch), which can carry
+  // Virtual Agent API calls, and any request signed in as the Ascend user. If the request or its URI
+  // cannot be read or decoded, the lookup is limited too (fail closed). An email lookup that also
+  // has ^NQ (an OR'd query, which could widen it), or follows one, is limited too. Other queries, and work with no
+  // HTTP request, are not touched. Verified with Virtual Agent API $VA_VERIFIED_VERSION.
   var q = String(current.getEncodedQuery());
-  if (q.indexOf('email=') !== 0 || q.indexOf('$LOOKUP_SHAPE') < 0) return;
+  if (!/(^|\^)(NQ)?email=/.test(q)) return;
+  if (q.indexOf('$LOOKUP_SHAPE') < 0 && q.indexOf('^NQ') < 0) return;
   var covered = false;
   try {
+    covered = String(gs.getUserID()) === '$ASCEND_ID';
     var tx = GlideTransaction.get();
     var req = tx ? tx.getRequest() : null;
-    if (req) {
+    if (req && !covered) {
       var uri = String(req.getRequestURI() || '');
       for (var i = 0; i < 3; i++) {
         var decoded = decodeURIComponent(uri);
@@ -856,7 +903,7 @@ if [[ "$ASCEND" == 1 ]]; then
         uri = decoded;
       }
       uri = uri.toLowerCase().replace(/\\\\/g, '/').replace(/;[^\/]*/g, '').replace(/\/{2,}/g, '/');
-      covered = /\/sn_va_as_service(\/|\$)/.test(uri);
+      covered = /\/sn_va_as_service(\/|\$)/.test(uri) || /^\/api\/now\/(v[0-9]+\/)?batch(\/|\$)/.test(uri);
     }
   } catch (e) {
     covered = true;
@@ -883,17 +930,19 @@ EOF
   ensure_rule "$RULE_LINK" provider_user_map "$RULE_LINK_ROW" '{"action_insert":"true","action_update":"true"}' "$link_script"
 
   section "Virtual Agent API provider and channel"
-  if [[ -n "$PA_MA" && "$PA_MA" == "$MA_ID" ]]; then
-    note "'$PROVIDER_APP_NAME' already uses this message auth"
-  else
-    write PATCH sys_cs_provider_application "$PA_ID" "$(jq -nc --arg m "$MA_ID" '{message_auth: $m}')" \
-      "set the message auth of '$PROVIDER_APP_NAME' (was empty)"
-  fi
+  # The channel first, then the provider's message auth, which switches the token on: the token is
+  # never live on an asynchronous channel the guard rules were not verified with.
   if [[ "$CH_SYNC" == true ]]; then
     note "the '$CHANNEL_NAME' channel is already synchronous"
   else
     write PATCH sys_cs_channel "$CH_ID" '{"synchronous":"true"}' \
       "make the '$CHANNEL_NAME' channel synchronous (replies come back on the same request; was $CH_SYNC)"
+  fi
+  if [[ -n "$PA_MA" && "$PA_MA" == "$MA_ID" ]]; then
+    note "'$PROVIDER_APP_NAME' already uses this message auth"
+  else
+    write PATCH sys_cs_provider_application "$PA_ID" "$(jq -nc --arg m "$MA_ID" '{message_auth: $m}')" \
+      "set the message auth of '$PROVIDER_APP_NAME' (was empty)"
   fi
   if [[ "$DRY_RUN" == 0 ]]; then
     [[ "$(jf "$(one sys_cs_provider_application "sys_id=$PA_ID" 'message_auth')" message_auth)" == "$MA_ID" ]] \

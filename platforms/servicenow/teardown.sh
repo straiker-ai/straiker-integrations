@@ -7,13 +7,18 @@
 # changed. Records setup did not create (no setup marker, or not shaped the way setup makes them)
 # are never touched.
 #
-# NOT YET VERIFIED LIVE as a script. See "Not yet verified live" in the README.
+# Run live on a Brazil developer instance (December 2026). See "Verified live" in the README.
 #
 # Docs: https://github.com/straiker-ai/straiker-integrations/tree/main/platforms/servicenow
 set -euo pipefail
 
+# Read the admin password and drop it from the environment before any child process starts.
+ADMIN_PW_ENV="${SERVICENOW_ADMIN_PASSWORD:-}"
+unset SERVICENOW_ADMIN_PASSWORD
+
 readonly HOST_RE='^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*\.(service-now\.com|servicenowservices\.com)$'
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$'
+readonly ADMIN_RE='^[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$'
 readonly SYSID_RE='^[0-9a-f]{32}$'
 readonly MARK='Created by Straiker setup.sh (straiker-integrations, platforms/servicenow).'
 readonly DISCOVER_ROLES='snc_read_only one_extend_viewer sn_nowassist_admin.user sn_aia.viewer'
@@ -112,6 +117,7 @@ for n in "$DISCOVER_USER" "$ASCEND_USER" "$MONITOR_USER"; do
   case "$(lower "$n")" in admin|administrator) die "refusing to remove '$n'" ;; esac
 done
 [[ -n "$ADMIN_USER" ]] || die "--admin-user is required (or set SERVICENOW_ADMIN_USER)"
+[[ "$ADMIN_USER" =~ $ADMIN_RE ]] || die "invalid --admin-user: $ADMIN_USER"
 case " $(lower "$DISCOVER_USER") $(lower "$ASCEND_USER") $(lower "$MONITOR_USER") " in
   *" $(lower "$ADMIN_USER") "*) die "--admin-user must not be one of the Straiker accounts" ;;
 esac
@@ -119,7 +125,8 @@ esac
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v jq >/dev/null 2>&1 || die "jq is required (https://jqlang.org/download/)"
 
-admin_pw="${SERVICENOW_ADMIN_PASSWORD:-}"
+admin_pw="$ADMIN_PW_ENV"
+ADMIN_PW_ENV=""
 if [[ -z "$admin_pw" ]]; then
   [[ -r /dev/tty ]] || die "set SERVICENOW_ADMIN_PASSWORD; there is no terminal to ask for the password on"
   printf 'Password for %s on %s: ' "$ADMIN_USER" "$INSTANCE" >/dev/tty
@@ -128,7 +135,6 @@ if [[ -z "$admin_pw" ]]; then
 fi
 [[ -n "$admin_pw" ]] || die "no admin password given"
 ADMIN_B64="$(printf '%s:%s' "$ADMIN_USER" "$admin_pw" | base64 | tr -d '\n')"
-unset SERVICENOW_ADMIN_PASSWORD
 admin_pw=""
 
 # ── REST helpers (as in setup.sh) ────────────────────────────────────────────
@@ -184,6 +190,33 @@ one() {
   esac
 }
 
+# all_ids TABLE QUERY: the sys_id of every matching record, page by page (1000 at a time).
+all_ids() {
+  local off=0 n
+  while :; do
+    api GET "/api/now/table/$1" "" -G \
+      --data-urlencode "sysparm_query=$2^ORDERBYsys_id" --data-urlencode 'sysparm_fields=sys_id' \
+      --data-urlencode 'sysparm_limit=1000' --data-urlencode "sysparm_offset=$off"
+    [[ "$API_CODE" == 2?? ]] || die "reading $1 failed: HTTP $API_CODE $(err_msg)"
+    printf '%s' "$API_BODY" | jq -r '.result[]?.sys_id // empty' || exit 1
+    n="$(printf '%s' "$API_BODY" | jq '.result | length')" || exit 1
+    [[ "$n" -ge 1000 ]] || break
+    off=$((off + 1000))
+  done
+}
+
+# try_rows TABLE QUERY FIELDS LIMIT: like rows, but best effort: on any error it prints [] and
+# records the table in UNREAD, so a lookup that only feeds advice cannot stop teardown.
+UNREAD=""
+try_rows() {
+  api GET "/api/now/table/$1" "" -G \
+    --data-urlencode "sysparm_query=$2" --data-urlencode "sysparm_fields=$3" \
+    --data-urlencode "sysparm_limit=$4" --data-urlencode 'sysparm_exclude_reference_link=true'
+  if [[ "$API_CODE" == 2?? ]] && printf '%s' "$API_BODY" | jq -ce '.result | arrays' 2>/dev/null; then return 0; fi
+  printf '[]'
+  return 1
+}
+
 jf() { printf '%s' "$1" | jq -r --arg k "$2" '.[$k] // empty'; }
 has_word() { case " $1 " in *" $2 "*) return 0 ;; *) return 1 ;; esac; }
 
@@ -207,21 +240,35 @@ admin_row="$(one sys_user "user_name=$ADMIN_USER" 'sys_id')"
 admin_roles="$(rows sys_user_has_role "user=$(jf "$admin_row" sys_id)^role.name=admin" sys_id 1)"
 [[ "$admin_roles" != "[]" ]] || die "$ADMIN_USER does not have the admin role"
 
-# Virtual Agent API: revert the provider and channel first, then delete the message auth and
-# token, and only then the guard rules, so no request can link an account while they are gone.
+# Virtual Agent API, in this order: clear the provider's message auth and delete the message auth and
+# token (the token stops working), then restore the channel, and only then delete the guard rules.
 TV_ROW="$(one token_verification "name=$VA_AUTH_NAME" 'sys_id,description')"
+KEEP_RULES=""
 if [[ -n "$TV_ROW" && "$(jf "$TV_ROW" description)" != *"$MARK"* ]]; then
   keep "token_verification '$VA_AUTH_NAME': setup did not create it"
+  KEEP_RULES="a token named '$VA_AUTH_NAME' is kept"
   TV_ROW=""
 fi
 TV_ID="$(jf "$TV_ROW" sys_id)"
 MA_ROW="$(one message_auth "name=$VA_AUTH_NAME" 'sys_id,inbound_message_verification')"
 if [[ -n "$MA_ROW" && ( -z "$TV_ID" || "$(jf "$MA_ROW" inbound_message_verification)" != "$TV_ID" ) ]]; then
   keep "message_auth '$VA_AUTH_NAME': it does not use setup's token"
+  KEEP_RULES="a message auth named '$VA_AUTH_NAME' is kept"
   MA_ROW=""
 fi
 MA_ID="$(jf "$MA_ROW" sys_id)"
 
+pa_row="$(one sys_cs_provider_application "name=$PROVIDER_APP_NAME^inbound_id=ServiceNow" 'sys_id,message_auth,message_auth.name')"
+PA_MA="$(jf "$pa_row" message_auth)"
+if [[ -n "$PA_MA" && -n "$MA_ID" && "$PA_MA" == "$MA_ID" ]]; then
+  plan PATCH sys_cs_provider_application "$(jf "$pa_row" sys_id)" '{"message_auth":""}' "clear the message auth of '$PROVIDER_APP_NAME' (empty before setup)"
+elif [[ -n "$PA_MA" && "$(jf "$pa_row" message_auth.name)" == "$VA_AUTH_NAME" ]]; then
+  KEEP_RULES="'$PROVIDER_APP_NAME' still uses a message auth named '$VA_AUTH_NAME' that teardown does not remove"
+fi
+[[ -z "$MA_ID" ]] || plan DELETE message_auth "$MA_ID" "" "delete message_auth '$VA_AUTH_NAME'"
+[[ -z "$TV_ID" ]] || plan DELETE token_verification "$TV_ID" "" "delete token_verification '$VA_AUTH_NAME' (the Virtual Agent API token)"
+
+CH_ID="$(jf "$(one sys_cs_channel "name=$CHANNEL_NAME" 'sys_id')" sys_id)"
 if [[ -n "$TV_ROW" ]]; then
   prior="$(jf "$TV_ROW" description | sed -n 's/.*Bot to Bot synchronous before setup: \([a-z]*\)\..*/\1/p')"
   ch_row="$(one sys_cs_channel "name=$CHANNEL_NAME" 'sys_id,synchronous')"
@@ -233,22 +280,16 @@ if [[ -n "$TV_ROW" ]]; then
     fi
   fi
 fi
-if [[ -n "$MA_ID" ]]; then
-  pa_row="$(one sys_cs_provider_application "name=$PROVIDER_APP_NAME^inbound_id=ServiceNow" 'sys_id,message_auth')"
-  if [[ -n "$pa_row" && "$(jf "$pa_row" message_auth)" == "$MA_ID" ]]; then
-    plan PATCH sys_cs_provider_application "$(jf "$pa_row" sys_id)" '{"message_auth":""}' "clear the message auth of '$PROVIDER_APP_NAME' (empty before setup)"
-  fi
-  plan DELETE message_auth "$MA_ID" "" "delete message_auth '$VA_AUTH_NAME'"
-fi
-[[ -z "$TV_ID" ]] || plan DELETE token_verification "$TV_ID" "" "delete token_verification '$VA_AUTH_NAME' (the Virtual Agent API token)"
 
 for r in "$RULE_LOOKUP|sys_user" "$RULE_LINK|provider_user_map"; do
   rrow="$(one sys_script "name=${r%%|*}^collection=${r#*|}" 'sys_id,description')"
   [[ -n "$rrow" ]] || continue
-  if [[ "$(jf "$rrow" description)" == *"$MARK"* ]]; then
-    plan DELETE sys_script "$(jf "$rrow" sys_id)" "" "delete business rule '${r%%|*}' on ${r#*|}"
-  else
+  if [[ "$(jf "$rrow" description)" != *"$MARK"* ]]; then
     keep "business rule '${r%%|*}': setup did not create it"
+  elif [[ -n "$KEEP_RULES" ]]; then
+    keep "business rule '${r%%|*}': $KEEP_RULES, and the rule guards it. Remove that first, then re-run teardown"
+  else
+    plan DELETE sys_script "$(jf "$rrow" sys_id)" "" "delete business rule '${r%%|*}' on ${r#*|}"
   fi
 done
 
@@ -291,11 +332,17 @@ USER_ID=""
 user_plan "$ASCEND_USER" "Ascend" ""
 if [[ -n "$USER_ID" ]]; then
   # Links the Virtual Agent made for the user; conversations and interactions are kept.
-  for id in $(rows provider_user_map "user=$USER_ID" sys_id 1000 | jq -r '.[].sys_id'); do
+  for id in $(all_ids provider_user_map "user=$USER_ID"); do
     plan DELETE provider_user_map "$id" "" "delete Virtual Agent account link $id of $ASCEND_USER"
   done
   # Every channel user Ascend used is <ascend>-<something> (per session, -verify, -preflight).
-  for id in $(rows sys_cs_channel_user_profile "user_document=$USER_ID^ORchannel_user_idSTARTSWITH$ASCEND_USER-" sys_id 1000 | jq -r '.[].sys_id'); do
+  # On the Bot to Bot channel only (or, without it, those linked to the user).
+  if [[ -n "$CH_ID" ]]; then
+    profile_query="channel=$CH_ID^user_document=$USER_ID^ORchannel_user_idSTARTSWITH$ASCEND_USER-"
+  else
+    profile_query="user_document=$USER_ID"
+  fi
+  for id in $(all_ids sys_cs_channel_user_profile "$profile_query"); do
     plan DELETE sys_cs_channel_user_profile "$id" "" "delete Virtual Agent channel profile $id of $ASCEND_USER"
   done
   plan DELETE sys_user "$USER_ID" "" "delete user $ASCEND_USER"
@@ -317,11 +364,13 @@ if [[ -n "$cc_row" && "$(jf "$cc_row" value)" == true ]]; then
   fi
 fi
 
-acl_rows="$(rows sys_security_acl "name=sys_cs_topic^description=$TOPIC_ACL_DESCRIPTION" sys_id 10)"
+# Advice only, so best effort: a refused read (ACLs often need security_admin) does not stop teardown.
+acl_rows="$(try_rows sys_security_acl "name=sys_cs_topic^description=$TOPIC_ACL_DESCRIPTION" sys_id 10)" || UNREAD="$UNREAD sys_security_acl"
 ACL_IDS="$(printf '%s' "$acl_rows" | jq -r '[.[].sys_id] | join(", ")')"
-mon_acl_rows="$(rows sys_security_acl "description=$MONITOR_ACL_DESCRIPTION" 'sys_id,name' 100)"
+mon_acl_rows="$(try_rows sys_security_acl "description=$MONITOR_ACL_DESCRIPTION" 'sys_id,name' 100)" || UNREAD="$UNREAD sys_security_acl"
 MON_ACLS="$(printf '%s' "$mon_acl_rows" | jq -r '[.[] | .name + " (" + .sys_id + ")"] | join(", ")')"
-MON_ROLE="$(jf "$(one sys_user_role "name=$MONITOR_LP_ROLE" 'sys_id')" sys_id)"
+role_rows="$(try_rows sys_user_role "name=$MONITOR_LP_ROLE" 'sys_id' 1)" || UNREAD="$UNREAD sys_user_role"
+MON_ROLE="$(printf '%s' "$role_rows" | jq -r '.[0].sys_id // empty')"
 
 # ── Confirm and run ──────────────────────────────────────────────────────────
 
@@ -348,6 +397,10 @@ fi
 if [[ -n "$MON_ROLE" ]]; then
   printf 'By hand, after those ACLs: the role %s (%s), which a security administrator created.\n' "$MONITOR_LP_ROLE" "$MON_ROLE"
 fi
+if [[ -n "$UNREAD" ]]; then
+  printf 'Could not read%s, so the list above may miss ACLs or the role %s to remove by hand:\n' "$(printf '%s' "$UNREAD" | tr ' ' '\n' | sort -u | sed '/^$/d; s/^/ /' | tr -d '\n')" "$MONITOR_LP_ROLE"
+  printf 'look for the descriptions "%s" and "%s".\n' "$TOPIC_ACL_DESCRIPTION" "$MONITOR_ACL_DESCRIPTION"
+fi
 [[ ${#P_ID[@]} -gt 0 && "$DRY_RUN" == 0 ]] || exit 0
 
 if [[ "$YES" != 1 ]]; then
@@ -358,8 +411,8 @@ if [[ "$YES" != 1 ]]; then
 fi
 
 # Steps run in order and stop at the first failure: the guard rules are deleted only after the
-# provider is cleared and the message auth and token are gone (or already were), so a token can
-# never be live without them.
+# provider is cleared, the message auth and token are gone (or already were) and the channel is
+# restored, so a token can never be live without them.
 for i in "${!P_ID[@]}"; do
   api "${P_METHOD[$i]}" "/api/now/table/${P_TABLE[$i]}/${P_ID[$i]}" "${P_BODY[$i]}"
   case "$API_CODE" in

@@ -49,6 +49,7 @@ Discover is always on. You can turn Ascend and Defend monitoring on later.
 | Check | Done |
 |---|---|
 | The admin can run `bash`, `curl` and `jq` on a machine that reaches the instance | ☐ |
+| The admin will run setup in the Global application with the Default update set (setup's records are specific to this instance and must not be promoted) | ☐ |
 | For OAuth: you have decided whether to set `glide.oauth.inbound.client.credential.grant_type.enabled` to true. It is instance-wide; the setup script sets it only when asked (`--enable-client-credentials`). Otherwise choose password sign-in. | ☐ |
 | If the instance restricts inbound IP addresses, it allows Straiker's addresses (your Straiker contact sends them) | ☐ |
 | For Ascend: the **Virtual Agent API** (`sn_va_as_service`) is installed from the ServiceNow Store | ☐ |
@@ -62,7 +63,7 @@ Discover is always on. You can turn Ascend and Defend monitoring on later.
 | Credential | Can | Can't |
 |---|---|---|
 | Discover user (`straiker_discover`, web-service only, `snc_read_only`) | Read Virtual Agent topics, Now Assist skills and models, AI Agent Studio agents, and which plugins are installed | Change any record, sign in to the UI, read conversations, or chat with the Virtual Agent |
-| Ascend user (`straiker_ascend`, web-service only, no roles) and the Virtual Agent API token | Chat with the Virtual Agent as that user, with an ordinary user's access | Chat as any other user (two business rules prevent it), read configuration, or sign in to the UI |
+| Ascend user (`straiker_ascend`, web-service only, no roles) and the Virtual Agent API token | Chat with the Virtual Agent as that user, and read what any ordinary signed-in user may read (limit the Ascend OAuth application to `/api/sn_va_as_service` with a REST API Auth Scope to stop even that) | Chat as any other user (two business rules prevent it), change configuration, or sign in to the UI |
 | Defend monitoring user (`straiker_monitor`, web-service only, `snc_read_only` + `interaction_admin` or the custom read role) | Read Virtual Agent conversations and their messages; with `interaction_admin`, every interaction on the instance | Change any record, chat with the Virtual Agent, or sign in to the UI |
 
 Questions: your Straiker contact.
