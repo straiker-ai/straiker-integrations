@@ -97,6 +97,13 @@ def query(table, q):
     return out
 
 
+def encrypt(table, rec, qs):
+    """An encrypted field written without sysparm_input_display_value=true is stored unusable."""
+    if table == "sys_generative_ai_custom_header_api_key_credentials" and "api_key" in rec:
+        if qs.get("sysparm_input_display_value") != "true":
+            rec["api_key"] = "unusable"
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -147,6 +154,8 @@ class H(BaseHTTPRequestHandler):
             if f["method"] == method and f["table"] == table and f.get("count", 1) > 0:
                 f["count"] = f.get("count", 1) - 1
                 return self.send(500, {"error": {"message": "injected failure"}})
+        if table in STATE.get("_no_table", []):
+            return self.send(400, {"error": {"message": "Invalid table " + table}})
         recs = STATE.setdefault(table, [])
         if method == "GET":
             rows = query(table, qs.get("sysparm_query", ""))
@@ -163,13 +172,22 @@ class H(BaseHTTPRequestHandler):
                 rec.setdefault("client_id", secrets.token_hex(16))
             if table == "sys_user_has_role":
                 rec.setdefault("inherited", "false")  # as ServiceNow stores a direct grant
+            if table == "sysauto_script":
+                # The job's log lines are the test's: _job_lines, each after the marker its script sets.
+                mark = re.search(r'STRK_MARK = "(\w+)"', rec.get("script", ""))
+                STATE.setdefault("syslog", []).extend(
+                    {"sys_id": secrets.token_hex(16), "message": f"{mark.group(1)}|{line}"}
+                    for line in STATE.get("_job_lines", []) if mark)
+            encrypt(table, rec, qs)
             recs.append(rec)
             return self.send(201, {"result": {"sys_id": rec["sys_id"]}})
         rec = next((r for r in recs if r["sys_id"] == sid), None)
         if rec is None:
             return self.send(404, {"error": {"message": "No Record found"}})
         if method == "PATCH":
-            rec.update({k: str(v) for k, v in self.body().items()})
+            new = {k: str(v) for k, v in self.body().items()}
+            encrypt(table, new, qs)
+            rec.update(new)
             return self.send(200, {"result": {"sys_id": sid}})
         if method == "DELETE":
             recs.remove(rec)

@@ -18,6 +18,7 @@ Discover is always on. You can turn Ascend and Defend monitoring on later.
 | **Discover** | Lists the instance's Virtual Agent and published topics, Now Assist skills, generative AI models, and AI Agent Studio agents where installed. Reads configuration only, never conversations, and cannot change anything. | Always on |
 | **Ascend** | Red-team tests the Virtual Agent through the Virtual Agent API, as a test user with no roles. Topics run for real: a topic that opens a ticket opens a real one. Classic topics only for now. | ☐ Yes ☐ No |
 | **Defend monitoring** | Reads the Virtual Agent's conversations every 15 minutes, after they happen, and scores each turn. Reports what it finds; cannot block a reply. Its read-only user holds `interaction_admin` to read message text, or a custom role with read ACLs your security administrator adds. | ☐ Yes ☐ No |
+| **Defend guardrail** | Checks AI agent and Now Assist prompts and responses through AI Guardian, which can block them. Replaces the instance's current guardrail provider. | ☐ Yes ☐ No |
 
 ---
 
@@ -29,6 +30,7 @@ Discover is always on. You can turn Ascend and Defend monitoring on later.
 | Whoever owns instance-wide OAuth settings | Allowing the OAuth client-credentials grant (see section 4) | |
 | Virtual Agent owner | Ascend: confirming the Bot to Bot channel and the Virtual Agent API are not used by another integration, and which topics have side effects | |
 | Security administrator (optional) | Discover: the read ACL for published topics, if Straiker reports that table as denied. Defend: the custom role and read ACLs, if you choose least privilege over `interaction_admin` | |
+| AI Guardian owner (`sn_nowassist_admin.nsa_admin`) | Defend guardrail: making Straiker the active guardrail provider | |
 | Straiker console admin | Entering the details and connecting | |
 
 ---
@@ -52,6 +54,7 @@ Discover is always on. You can turn Ascend and Defend monitoring on later.
 | The admin will run setup in the Global application with the Default update set (setup's records are specific to this instance and must not be promoted) | ☐ |
 | For OAuth: you have decided whether to set `glide.oauth.inbound.client.credential.grant_type.enabled` to true. It is instance-wide; the setup script sets it only when asked (`--enable-client-credentials`). Otherwise choose password sign-in. | ☐ |
 | If the instance restricts inbound IP addresses, it allows Straiker's addresses (your Straiker contact sends them) | ☐ |
+| For the Defend guardrail: AI Admin Hub shows **Guardrail service providers** under AI Guardian (Zurich or later, with a Now Assist or ServiceNow Otto application) | ☐ |
 | For Ascend: the **Virtual Agent API** (`sn_va_as_service`) is installed from the ServiceNow Store | ☐ |
 | For Ascend: no other integration uses the Virtual Agent API's Bot to Bot channel (setup refuses otherwise) | ☐ |
 | For Ascend: you have reviewed which Virtual Agent topics create records, and accept that test runs may create them | ☐ |

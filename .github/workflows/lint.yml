@@ -40,6 +40,8 @@ jobs:
           persist-credentials: false
       - name: tests/servicenow/run.sh
         run: tests/servicenow/run.sh
+      - name: tests/servicenow/run-guardrail.sh
+        run: tests/servicenow/run-guardrail.sh
 
   powershell:
     runs-on: ubuntu-24.04

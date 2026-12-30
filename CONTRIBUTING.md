@@ -19,6 +19,8 @@ repository, where its code, tests and changes are reviewed:
   `straiker-ai/artifacts`.
 - `platforms/aws-bedrock/straiker-agentcore-harness.yaml` is built from `harness-hook` in
   `straiker-ai/straiker-agentcore-guardrails` (`cloudformation/straiker-harness-hook.yaml` there).
+- `platforms/servicenow/guardrail/*.js` are the AI Guardian transformer scripts from
+  `servicenow/guardian` in `straiker-ai/straiker-servicenow-platform`.
 
 Only the built template is published here, byte-identical to the source build and listed in the
 release's `SHA256SUMS`. It is never edited here, and none of its code is copied into another file of
@@ -37,8 +39,8 @@ Every script or template must:
 2. **Never contact Straiker.** It changes the customer's account and prints the values to paste
    into the console; the customer pastes them. The exception is a built runtime template published
    under the scope exception above: what `straiker-agentcore-gateway.yaml` and
-   `straiker-agentcore-harness.yaml` install sends the traffic they protect to Straiker to be
-   checked, and their platform README says exactly what is sent.
+   `straiker-agentcore-harness.yaml` install, and the AI Guardian guardrail `setup-guardrail.sh`
+   installs, send the traffic they protect to Straiker to be checked, and their platform README says exactly what is sent.
 3. **Print the values to paste**, named as the console names its fields, in the console's order.
 4. **Support `--help`, and `--dry-run` when it changes anything.** A dry run prints every change
    and makes none (read-only lookups are fine so the plan shows real IDs). It never shows a secret.
